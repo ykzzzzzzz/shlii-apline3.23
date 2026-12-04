@@ -2,6 +2,7 @@
 
 state_defaults() {
 	HY2_ENABLED=no
+	CF_ENABLED=yes
 	TCP_IN=60004
 	TCP_OUT=''
 	UDP_IN=60002
@@ -16,6 +17,7 @@ state_defaults() {
 	CERT_MODE=''
 	PREV_HY2_ENABLED=no
 	PREV_UDP_IN=''
+	PREV_CF_ENABLED=no
 }
 
 # 只接受白名单键与受限字符集，不使用 eval
@@ -24,7 +26,7 @@ state_load() {
 	[ -f "$MANAGED_ENV" ] || return 0
 	while IFS='=' read -r _k _v; do
 		case "$_k" in
-		HY2_ENABLED | TCP_IN | TCP_OUT | UDP_IN | UDP_OUT | PUBLIC_ADDR | NODE_PREFIX | CF_HOSTNAME | VLESS_UUID | SNELL_PSK | HY2_PASSWORD | HY2_SNI | CERT_MODE) ;;
+		HY2_ENABLED | CF_ENABLED | TCP_IN | TCP_OUT | UDP_IN | UDP_OUT | PUBLIC_ADDR | NODE_PREFIX | CF_HOSTNAME | VLESS_UUID | SNELL_PSK | HY2_PASSWORD | HY2_SNI | CERT_MODE) ;;
 		*) continue ;;
 		esac
 		case "$_v" in
@@ -35,6 +37,7 @@ state_load() {
 		esac
 		case "$_k" in
 		HY2_ENABLED) HY2_ENABLED=$_v ;;
+		CF_ENABLED) CF_ENABLED=$_v ;;
 		TCP_IN) TCP_IN=$_v ;;
 		TCP_OUT) TCP_OUT=$_v ;;
 		UDP_IN) UDP_IN=$_v ;;
@@ -51,12 +54,14 @@ state_load() {
 	done < "$MANAGED_ENV"
 	PREV_HY2_ENABLED=$HY2_ENABLED
 	PREV_UDP_IN=$UDP_IN
+	PREV_CF_ENABLED=$CF_ENABLED
 }
 
 state_save() {
 	{
 		printf 'STATE_VERSION=1\n'
 		printf 'HY2_ENABLED=%s\n' "$HY2_ENABLED"
+		printf 'CF_ENABLED=%s\n' "$CF_ENABLED"
 		printf 'TCP_IN=%s\n' "$TCP_IN"
 		printf 'TCP_OUT=%s\n' "$TCP_OUT"
 		printf 'UDP_IN=%s\n' "$UDP_IN"
@@ -145,7 +150,7 @@ backup_record_services() {
 		if service_exists "$_s"; then _exists=yes; fi
 		if service_in_default "$_s"; then _inrun=yes; fi
 		if service_running "$_s"; then _running=yes; fi
-		_pid=$(proc_pid "$(service_proc_name "$_s")")
+		_pid=$(proc_pid "$(service_proc_name "$_s")" "$(service_bin_path "$_s")")
 		manifest_add "service $_s exists=$_exists in_default=$_inrun running=$_running pid=${_pid:-none}"
 	done
 }
@@ -155,6 +160,15 @@ service_proc_name() {
 	"$SINGBOX_SERVICE") printf 'sing-box' ;;
 	"$CF_SERVICE") printf 'cloudflared' ;;
 	*) printf '%s' "$1" ;;
+	esac
+}
+
+# 用于按 /proc/<pid>/exe 精确匹配进程，避免只靠进程名漏判
+service_bin_path() {
+	case "$1" in
+	"$SINGBOX_SERVICE") printf '%s' "$BIN_PATH" ;;
+	"$CF_SERVICE") printf '%s' "$CLOUDFLARED_BIN" ;;
+	*) printf '' ;;
 	esac
 }
 

@@ -26,14 +26,18 @@ sh tests/run-tests.sh
 | 10 | token 经 stdin 落盘、不含尾部换行、权限位与复用判定 |
 | 11 | 既有配置审阅：卖家五入站识别与停用清单、UUID 只取自 VLESS WS 入站、未知入站与自定义出站/路由规则导致中止；多同类入站、多用户、白名单外自定义字段一律中止 |
 | 12 | Connector 注册判定：只采信本次启动后的记录，旧注册与旧鉴权失败都不误判，时间戳缺失或日志被截断时不判定为成功 |
-| 13 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
+| 13 | 进程匹配：按 `/proc/<pid>/exe` 实际二进制路径（含 ` (deleted)` 后缀）与 `/proc/<pid>/comm` 合并匹配，不只靠进程名 |
+| 14 | 回环 WebSocket 自检：HTTP 状态码与 curl 退出码分离；**curl 返回 101 且退出码 28 判定成功**；非 101、无输出、非 `/cf` 路径返回 101 均判失败；Cloudflare 未启用时跳过 |
+| 15 | 监听归属与就绪重试：监听必须归属本脚本的 sing-box PID（`pid=` 记号精确匹配，4242 不会命中 42421）；进程稍晚出现时在有限次数内重试成功 |
+| 16 | Cloudflare 开关：关闭时不生成 VLESS WS 入站、不导出对应节点、节点数 1 或 2、`managed.env` 记录 `CF_ENABLED` |
+| 17 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
 
 ### 本次本地结果
 
 环境：Windows 11 + Git Bash（`sh` 为 GNU bash 5.2 POSIX 模式），未使用 WSL、未使用 Docker。
 
 ```
-结果：通过 131，失败 0，跳过 5
+结果：通过 164，失败 0，跳过 5
 ```
 
 跳过的 5 项及原因：
@@ -46,7 +50,43 @@ sh tests/run-tests.sh
 
 第 11 组另外用一份临时下载的 jq 1.7.1（未入库、已删除）单独跑过一遍：夹具与新增的多同类入站 / 多用户 / 自定义字段夹具共 16 项断言全部通过。这只验证了 jq 表达式本身，不代表 Alpine 上的最终结果。
 
-第 1～10、12、13 组在非 Windows 的 POSIX 环境（含 Alpine 的 BusyBox ash）应可全部执行；本次未在 Alpine 上运行，见下方待实测。
+第 1～12、14～17 组在非 Windows 的 POSIX 环境（含 Alpine 的 BusyBox ash）应可全部执行；本次未在 Alpine 上运行，见下方待实测。
+
+第 13 组在 Windows 上用 `exe.target` 文件 + `readlink` 替身模拟 `/proc/<pid>/exe`（Git Bash 无法创建符号链接）；真实 `/proc` 上的 `readlink` 行为仍属待实测。
+
+## 真实环境测试记录
+
+### 第 1 次：真实 Alpine 3.23 NAT VPS（x86_64）—— 未通过，已回滚
+
+这是本仓库**第一次在真实 VPS 上部署**，结果是失败并由脚本自动回滚，没有留下任何改动。
+
+实际输出：
+
+```text
+== 服务器自检 ==
+  ok 已启用配置通过 sing-box check
+  ok sing-box 运行中
+  ok cloudflared-tunnel 运行中
+  !! 未找到 sing-box 进程
+  !! 回环 /cf 未返回 101（HTTP 101000）
+  !! 服务器自检未通过，正在回滚受管改动…
+```
+
+已实际通过的阶段（仅此而已）：只读预检、既有部署审阅、交互提问、摘要确认、备份、候选配置 `sing-box check`、应用（配置与二进制切换）、`sing-box` 与 `cloudflared-tunnel` 的 OpenRC 启动。
+
+失败的两项与根因：
+
+1. **回环 WebSocket 自检的确定性 Bug**（`lib/verify.sh`）。升级成功收到 HTTP 101 后连接保持打开，curl 一直等到 `--max-time` 并以退出码 28 结束；原实现把状态码与 `|| printf '000'` 写在同一个命令替换里，输出被拼成 `101000`，于是判定失败。已改为分别取回状态码与退出码：**只要状态码是 101 就判定握手成功**，退出码只用于诊断输出。
+2. **进程查找只依赖进程名精确匹配**（`lib/common.sh` 的 `proc_pid`）。原实现只有 `pgrep -x` / `pidof`，在该 VPS 的 BusyBox 环境下取不到 PID，导致「未找到 sing-box 进程」并让监听核对整体失败。已改为优先按 `/proc/<pid>/exe` 的实际二进制路径（兼容 ` (deleted)` 后缀）与 `/proc/<pid>/comm` 匹配，`pgrep` / `pidof` 只作兜底；监听核对改为按 `pid=` 记号精确匹配全部 sing-box PID，并在启动后做有限次数的就绪重试（默认 10 次、间隔 1 秒）。
+
+修复范围**没有**放宽任何安全检查：自检仍然必须通过，回滚仍然照常执行；没有用「跳过自检」来规避问题。
+
+修复后的状态：**尚未在真实 VPS 上复测**。上面两项在本地只覆盖到纯函数与替身层面（第 13、14、15 组），真实 `/proc`、真实 curl、真实 OpenRC 启动时序仍需复测。
+
+### 与本次相关的其它改动
+
+- 新增「是否启用 Cloudflare Tunnel」选项。选否时：不下载/不启用 cloudflared、不询问 hostname 与 UUID、不生成 VLESS WS 入站、不导出对应节点、不做回环 WS 与 Connector 检查；本次关闭而上一轮启用过时会停用并移除 `cloudflared-tunnel` 服务定义与自启登记（二进制与 token 文件保留）。
+
 
 ## 待实测清单（必须在真实 Alpine 3.23 NAT VPS 上完成）
 
@@ -56,10 +96,12 @@ sh tests/run-tests.sh
 | --- | --- | --- |
 | 全新安装：TCP + Cloudflare | 监听集合恰为 `TCP_IN/tcp` 与 `127.0.0.1:10001/tcp`；导出 2 个节点 | 待实测 |
 | 全新安装：TCP + UDP + Cloudflare | 监听集合恰为三项；导出 3 个节点 | 待实测 |
+| 全新安装：不启用 Cloudflare | 只监听 `TCP_IN/tcp`（启用 UDP 时再加 `UDP_IN/udp`）；不安装 `cloudflared-tunnel`；导出 1 或 2 个节点 | 待实测（新增选项，本地仅覆盖纯函数） |
+| 从启用 Cloudflare 改为不启用 | `cloudflared-tunnel` 停止且移出 default 运行级别；`10001/tcp` 不再监听；导出不含 VLESS 节点 | 待实测（新增选项） |
 | TCP 与 UDP 使用相同端口号 | 两种协议各自正常监听，互不冲突 | 待实测 |
 | TCP 与 UDP 使用不同端口号 | 同上 | 待实测 |
-| 服务与 PID 归属 | `rc-service status` 正常；`ss -lntup` 显示监听进程为 sing-box | 待实测 |
-| 回环 WebSocket 升级 | `curl` 对 `http://127.0.0.1:10001/cf` 返回 101，其他路径不返回 101 | 待实测 |
+| 服务与 PID 归属 | `rc-service status` 正常；`ss -lntup` 显示监听进程为 sing-box | **第 1 次实测失败**（`pgrep -x` 取不到 PID），修复后待复测 |
+| 回环 WebSocket 升级 | `curl` 对 `http://127.0.0.1:10001/cf` 返回 101，其他路径不返回 101 | **第 1 次实测失败**（状态码与退出码被拼成 `101000`），修复后待复测 |
 | Connector 注册 | 日志出现 `Registered tunnel connection` 且 `protocol=http2` | 待实测 |
 | 开机自启与重启复检 | `rc-update show default` 含两个服务；重启后服务、监听、Connector 均恢复 | 待实测 |
 | 低内存运行 | cgroup 上限 128000000 字节下记录 `memory.current` / `memory.peak` / `memory.events`，无新增 OOM | 待实测 |

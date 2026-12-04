@@ -9,6 +9,7 @@
 : "${SHLII_CF_SERVICE:=cloudflared-tunnel}"
 : "${SHLII_VLESS_WS_PORT:=10001}"
 : "${SHLII_VLESS_WS_PATH:=/cf}"
+: "${SHLII_PROC_DIR:=/proc}"
 : "${ROTATE:=no}"
 
 BASE_DIR=$SHLII_BASE_DIR
@@ -35,6 +36,7 @@ SINGBOX_SERVICE=$SHLII_SINGBOX_SERVICE
 CF_SERVICE=$SHLII_CF_SERVICE
 VLESS_WS_PORT=$SHLII_VLESS_WS_PORT
 VLESS_WS_PATH=$SHLII_VLESS_WS_PATH
+PROC_DIR=$SHLII_PROC_DIR
 
 SECRET_ACTIVE=0
 REPLY_VALUE=''
@@ -416,11 +418,49 @@ port_is_managed() {
 }
 
 proc_pid() {
+	_p=$(proc_pids "$1" "${2:-}" | head -n 1)
+	if [ -n "$_p" ]; then
+		printf '%s' "$_p"
+		return 0
+	fi
 	if has_cmd pgrep; then
 		pgrep -x "$1" 2>/dev/null | head -n 1
 	elif has_cmd pidof; then
 		pidof "$1" 2>/dev/null | awk '{ print $1 }'
 	fi
+}
+
+# 列出匹配进程的 PID（每行一个）。
+# 先按 /proc/<pid>/exe 的真实二进制路径匹配，再按 /proc/<pid>/comm 匹配，
+# 最后才由 proc_pid 退回 pgrep/pidof：BusyBox 的 pgrep -x 在部分环境不可用或行为不同，
+# 只靠进程名精确匹配会漏判。
+proc_pids() {
+	_name=$1
+	_bin=${2:-}
+	for _d in "$PROC_DIR"/[0-9]*; do
+		[ -d "$_d" ] || continue
+		_pid=${_d##*/}
+		_match=no
+		if [ -n "$_bin" ]; then
+			_target=$(readlink "$_d/exe" 2>/dev/null) || _target=''
+			case "$_target" in
+			*' (deleted)') _target=${_target% (deleted)} ;;
+			esac
+			if [ "$_target" = "$_bin" ]; then
+				_match=yes
+			fi
+		fi
+		if [ "$_match" = no ] && [ -r "$_d/comm" ]; then
+			_comm=''
+			read -r _comm < "$_d/comm" 2>/dev/null || true
+			if [ "$_comm" = "$_name" ]; then
+				_match=yes
+			fi
+		fi
+		if [ "$_match" = yes ]; then
+			printf '%s\n' "$_pid"
+		fi
+	done
 }
 
 download_to() {

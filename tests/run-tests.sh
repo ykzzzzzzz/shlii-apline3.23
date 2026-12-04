@@ -601,7 +601,255 @@ else
 	skip "当前 date 不支持 -d @epoch，跳过 Connector 时间戳测试"
 fi
 
-printf '\n[13] 仓库自检\n'
+printf '\n[13] 进程匹配（/proc + 实际二进制路径，不只靠进程名）\n'
+# Windows 上无法创建符号链接，用 exe.target + readlink 替身模拟 /proc/<pid>/exe
+_shimbin=$TMP/shimbin
+mkdir -p "$_shimbin"
+cat > "$_shimbin/readlink" <<'SHIM_EOF'
+#!/bin/sh
+_a=''
+for _x in "$@"; do _a=$_x; done
+case "$_a" in
+*/exe)
+	_d=${_a%/exe}
+	if [ -f "$_d/exe.target" ]; then
+		cat "$_d/exe.target"
+		exit 0
+	fi
+	exit 1
+	;;
+esac
+exit 1
+SHIM_EOF
+chmod +x "$_shimbin/readlink"
+
+_proc=$TMP/fakeproc
+rm -rf "$_proc"
+mkdir -p "$_proc/1001" "$_proc/1002" "$_proc/1003" "$_proc/1004" "$_proc/1005" "$_proc/self"
+printf 'sing-box\n' > "$_proc/1001/comm"
+printf 'nginx\n' > "$_proc/1002/comm"
+printf 'sing-box\n' > "$_proc/1003/comm"
+printf 'sing-box-old\n' > "$_proc/1004/comm"
+printf 'whatever\n' > "$_proc/1005/comm"
+printf '%s (deleted)' "$BIN_PATH" > "$_proc/1004/exe.target"
+printf '%s' "$BIN_PATH" > "$_proc/1005/exe.target"
+PROC_DIR=$_proc
+
+_pids=$(PATH="$_shimbin:$PATH"; proc_pids sing-box "$BIN_PATH" | tr '\n' ' ')
+_pids=${_pids% }
+check_eq "1001 1003 1004 1005" "$_pids" "按 /proc 的 comm 与 exe 路径合并匹配 PID"
+
+_names=$(PATH="$_shimbin:$PATH"; proc_pids sing-box | tr '\n' ' ')
+_names=${_names% }
+check_eq "1001 1003" "$_names" "不传二进制路径时只按 comm 匹配"
+
+check_eq 1002 "$(PATH="$_shimbin:$PATH"; proc_pids nginx | tr '\n' ' ' | sed 's/ *$//')" "按名称匹配其他进程"
+check_eq '' "$(PATH="$_shimbin:$PATH"; proc_pids no-such-proc | tr -d '\n')" "无匹配时返回空"
+check_eq 1001 "$(PATH="$_shimbin:$PATH"; proc_pid sing-box "$BIN_PATH")" "proc_pid 返回首个匹配 PID"
+
+_pids2=$(PATH="$_shimbin:$PATH"; proc_pids sing-box "$TMP/other-binary" | tr '\n' ' ')
+_pids2=${_pids2% }
+check_eq "1001 1003" "$_pids2" "exe 路径不匹配时仍按 comm 匹配"
+PROC_DIR=$SHLII_PROC_DIR
+
+printf '\n[14] 回环 WebSocket 自检（HTTP 状态码与 curl 退出码分离）\n'
+_fakebin=$TMP/fakebin
+mkdir -p "$_fakebin"
+cat > "$_fakebin/curl" <<'CURL_EOF'
+#!/bin/sh
+_url=''
+for _x in "$@"; do _url=$_x; done
+case "$_url" in
+*"/cf")
+	printf '%s' "${FAKE_CF_CODE-101}"
+	exit "${FAKE_CF_RC-28}"
+	;;
+*)
+	printf '%s' "${FAKE_OTHER_CODE-404}"
+	exit "${FAKE_OTHER_RC-0}"
+	;;
+esac
+CURL_EOF
+chmod +x "$_fakebin/curl"
+
+ws_run() {
+	(
+		PATH="$_fakebin:$PATH"
+		CF_ENABLED=$1
+		CF_HOSTNAME=edge.example.com
+		export FAKE_CF_CODE FAKE_CF_RC FAKE_OTHER_CODE FAKE_OTHER_RC
+		verify_loopback_ws
+	) >/dev/null 2>&1
+}
+
+FAKE_CF_CODE=101
+FAKE_CF_RC=28
+FAKE_OTHER_CODE=404
+FAKE_OTHER_RC=0
+check_true "curl 返回 101 且退出码 28 时判定握手成功" ws_run yes
+
+FAKE_CF_RC=0
+check_true "curl 返回 101 且退出码 0 时判定握手成功" ws_run yes
+
+FAKE_CF_CODE=404
+FAKE_CF_RC=0
+check_false "非 101 状态码判定失败" ws_run yes
+
+FAKE_CF_CODE=''
+FAKE_CF_RC=7
+check_false "无输出且连接失败时判定失败" ws_run yes
+
+FAKE_CF_CODE=101
+FAKE_CF_RC=28
+FAKE_OTHER_CODE=101
+check_false "非 /cf 路径也返回 101 时判定失败" ws_run yes
+
+FAKE_CF_CODE=404
+FAKE_CF_RC=0
+FAKE_OTHER_CODE=404
+check_true "Cloudflare 未启用时跳过回环检查" ws_run no
+
+if grep -q "printf '000'" "$REPO_DIR/lib/verify.sh"; then
+	fail "verify.sh 不应再把 curl 退出码与状态码拼接到同一个输出里"
+else
+	pass "verify.sh 已分离状态码与 curl 退出码"
+fi
+
+printf '\n[15] 监听归属与启动就绪重试\n'
+SHLII_READY_RETRIES=1
+SHLII_READY_DELAY=0
+TCP_IN=60004
+HY2_ENABLED=no
+CF_ENABLED=no
+PREV_HY2_ENABLED=no
+PREV_CF_ENABLED=no
+DISABLED_PORTS=''
+_FAKE_PIDS=''
+_FAKE_TABLE=''
+
+run_listener_check() {
+	(
+		proc_pids() { [ -n "$_FAKE_PIDS" ] && printf '%s\n' "$_FAKE_PIDS"; return 0; }
+		listen_table() { printf '%s\n' "$_FAKE_TABLE"; }
+		service_running() { return 0; }
+		verify_listeners
+	) >/dev/null 2>&1
+}
+
+_FAKE_PIDS=4242
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=4242,fd=6))'
+check_true "监听归属匹配本进程 PID 时通过" run_listener_check
+
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=9999,fd=6))'
+check_false "监听归属其他 PID 时不通过" run_listener_check
+
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=42421,fd=6))'
+check_false "pid=42421 不会被 pid=4242 前缀误判为同一进程" run_listener_check
+
+_FAKE_PIDS=''
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=4242,fd=6))'
+check_false "找不到 sing-box 进程时不通过" run_listener_check
+
+# 启动就绪：前几次还没有进程，随后出现，应在有限次数内重试成功
+SHLII_READY_RETRIES=3
+_cnt=$TMP/retry.count
+printf '0' > "$_cnt"
+_FAKE_PIDS=4242
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=4242,fd=6))'
+(
+	proc_pids() {
+		_n=$(cat "$_cnt" 2>/dev/null || printf 0)
+		_n=$((_n + 1))
+		printf '%s' "$_n" > "$_cnt"
+		if [ "$_n" -lt 2 ]; then return 0; fi
+		printf '4242\n'
+	}
+	listen_table() { printf '%s\n' "$_FAKE_TABLE"; }
+	service_running() { return 0; }
+	verify_listeners
+) >/dev/null 2>&1
+if [ "$(cat "$_cnt")" -ge 2 ]; then
+	pass "进程稍后就绪时在重试次数内通过（尝试 $(cat "$_cnt") 次）"
+else
+	fail "未按预期重试（尝试 $(cat "$_cnt") 次）"
+fi
+SHLII_READY_RETRIES=1
+
+printf '\n[16] Cloudflare 开关\n'
+state_defaults
+TCP_IN=60004
+TCP_OUT=62004
+UDP_IN=60002
+UDP_OUT=62002
+PUBLIC_ADDR=203.0.113.10
+NODE_PREFIX=demo
+CF_HOSTNAME=edge.example.com
+VLESS_UUID=00000000-0000-4000-8000-000000000000
+SNELL_PSK=FIXTURE_SNELL_PSK_DO_NOT_USE
+HY2_PASSWORD=FIXTURE_HY2_PASSWORD_DO_NOT_USE
+HY2_SNI=hy2.example.com
+HY2_ENABLED=no
+CF_ENABLED=no
+
+render_config "$TMP/config-no-cf.json" >/dev/null 2>&1
+_rc=0
+json_valid "$TMP/config-no-cf.json" || _rc=$?
+if [ "$_rc" = 2 ]; then
+	skip "缺少 node 与 jq，跳过 JSON 结构校验"
+elif [ "$_rc" = 0 ]; then
+	pass "未启用 Cloudflare 时生成的配置是合法 JSON"
+else
+	fail "未启用 Cloudflare 时生成的配置不是合法 JSON"
+fi
+check_true "未启用 Cloudflare 时仍包含 Snell 入站" grep -q '"type": "snell"' "$TMP/config-no-cf.json"
+check_false "未启用 Cloudflare 时不生成 VLESS WS 入站" grep -q '"type": "vless"' "$TMP/config-no-cf.json"
+
+HY2_ENABLED=yes
+render_config "$TMP/config-no-cf-udp.json" >/dev/null 2>&1
+_rc=0
+json_valid "$TMP/config-no-cf-udp.json" || _rc=$?
+if [ "$_rc" = 2 ]; then
+	skip "缺少 node 与 jq，跳过 JSON 结构校验"
+elif [ "$_rc" = 0 ]; then
+	pass "未启用 Cloudflare 且启用 UDP 时配置仍是合法 JSON"
+else
+	fail "未启用 Cloudflare 且启用 UDP 时配置不是合法 JSON"
+fi
+check_true "未启用 Cloudflare 且启用 UDP 时包含 Hysteria2 入站" grep -q '"type": "hysteria2"' "$TMP/config-no-cf-udp.json"
+check_false "未启用 Cloudflare 且启用 UDP 时仍无 VLESS WS 入站" grep -q '"type": "vless"' "$TMP/config-no-cf-udp.json"
+
+HY2_ENABLED=no
+export_clients >/dev/null 2>&1
+check_false "未启用 Cloudflare 时不导出 VLESS 节点" grep -q 'type: vless' "$EXPORT_DIR/clash.yaml"
+check_false "未启用 Cloudflare 时不导出 vless 链接" grep -q 'vless://' "$EXPORT_DIR/shadowrocket.txt"
+check_eq 1 "$(export_node_count)" "未启用 Hysteria2 与 Cloudflare 时导出 1 个节点"
+check_true "手填字段写明未启用 Cloudflare" grep -q '未启用 Cloudflare' "$EXPORT_DIR/manual-fields.txt"
+
+HY2_ENABLED=yes
+export_clients >/dev/null 2>&1
+check_eq 2 "$(export_node_count)" "未启用 Cloudflare 且启用 UDP 时导出 2 个节点"
+
+CF_ENABLED=no
+state_save >/dev/null 2>&1
+CF_ENABLED=yes
+state_load
+check_eq no "$CF_ENABLED" "managed.env 记录并恢复 CF_ENABLED=no"
+check_eq no "$PREV_CF_ENABLED" "记录上一轮的 CF_ENABLED"
+CF_ENABLED=yes
+state_save >/dev/null 2>&1
+
+if grep -q '是否启用 Cloudflare Tunnel' "$REPO_DIR/deploy.sh"; then
+	pass "deploy.sh 提供 Cloudflare 启用选项"
+else
+	fail "deploy.sh 缺少 Cloudflare 启用选项"
+fi
+if grep -q 'disable_cloudflared' "$REPO_DIR/deploy.sh"; then
+	pass "deploy.sh 在关闭时移除既有 cloudflared 服务"
+else
+	fail "deploy.sh 未处理关闭 Cloudflare 的清理"
+fi
+
+printf '\n[17] 仓库自检\n'
 if grep -rn 'set -x' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" >/dev/null 2>&1; then
 	fail "脚本不应开启 set -x（会泄露凭据）"
 else

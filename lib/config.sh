@@ -188,15 +188,18 @@ render_config() {
 			printf '      }\n'
 			printf '    }'
 		fi
-		printf ',\n'
-		printf '    {\n'
-		printf '      "type": "vless",\n'
-		printf '      "tag": "vless-ws-in",\n'
-		printf '      "listen": "127.0.0.1",\n'
-		printf '      "listen_port": %s,\n' "$VLESS_WS_PORT"
-		printf '      "users": [ { "name": "default", "uuid": "%s" } ],\n' "$VLESS_UUID"
-		printf '      "transport": { "type": "ws", "path": "%s" }\n' "$VLESS_WS_PATH"
-		printf '    }\n'
+		if [ "$CF_ENABLED" = yes ]; then
+			printf ',\n'
+			printf '    {\n'
+			printf '      "type": "vless",\n'
+			printf '      "tag": "vless-ws-in",\n'
+			printf '      "listen": "127.0.0.1",\n'
+			printf '      "listen_port": %s,\n' "$VLESS_WS_PORT"
+			printf '      "users": [ { "name": "default", "uuid": "%s" } ],\n' "$VLESS_UUID"
+			printf '      "transport": { "type": "ws", "path": "%s" }\n' "$VLESS_WS_PATH"
+			printf '    }'
+		fi
+		printf '\n'
 		printf '  ],\n'
 		printf '  "outbounds": [ { "type": "direct", "tag": "direct" } ],\n'
 		printf '  "route": {\n'

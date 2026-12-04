@@ -32,6 +32,9 @@ usage() {
 流程：只读预检 → 既有部署审阅 → 交互提问 → 摘要确认 → 备份 → 准备并校验候选
       → 应用 → 服务器自检 → 登记开机自启 → 生成本机客户端导出
 
+交互提问会依次确认：是否启用 UDP Hysteria2、是否启用 Cloudflare Tunnel（不启用则跳过
+cloudflared、hostname、UUID、VLESS WS 入站与对应导出节点）、端口、公网入口地址与节点名前缀。
+
 备份完成后即进入事务保护：此后对证书、候选二进制、Tunnel token、配置、服务定义与
 自启状态的每一处修改都在回滚范围内，直到整次部署成功结束才关闭保护。
 
@@ -69,6 +72,14 @@ collect_answers() {
 	if [ "$HY2_ENABLED" = yes ]; then _def=yes; fi
 	ask_yesno "是否启用 UDP Hysteria2？" "$_def"
 	HY2_ENABLED=$REPLY_VALUE
+
+	_def=yes
+	if [ "$CF_ENABLED" = no ]; then _def=no; fi
+	ask_yesno "是否启用 Cloudflare Tunnel（经 Cloudflare 的 VLESS WS 节点）？" "$_def"
+	CF_ENABLED=$REPLY_VALUE
+	if [ "$CF_ENABLED" != yes ]; then
+		ok "未启用 Cloudflare：不安装 cloudflared、不询问 hostname 与 UUID、不创建 VLESS WS 入站与导出节点"
+	fi
 
 	ask_port "Snell TCP 内部监听端口" "$TCP_IN" 0 tcp "$VLESS_WS_PORT" 1
 	TCP_IN=$REPLY_VALUE
@@ -111,47 +122,49 @@ collect_answers() {
 		warn "前缀仅允许字母、数字、点、下划线与连字符，最长 32 字符"
 	done
 
-	while :; do
-		ask "Cloudflare 公共 hostname" "$CF_HOSTNAME"
-		if valid_fqdn "$REPLY_VALUE"; then
-			CF_HOSTNAME=$REPLY_VALUE
-			break
-		fi
-		warn "需要有效域名，例如 edge.example.com"
-	done
+	if [ "$CF_ENABLED" = yes ]; then
+		while :; do
+			ask "Cloudflare 公共 hostname" "$CF_HOSTNAME"
+			if valid_fqdn "$REPLY_VALUE"; then
+				CF_HOSTNAME=$REPLY_VALUE
+				break
+			fi
+			warn "需要有效域名，例如 edge.example.com"
+		done
 
-	_def=$VLESS_UUID
-	if [ -z "$_def" ]; then _def=$DISCOVERED_UUID; fi
-	while :; do
-		if [ -n "$_def" ]; then
-			ask "VLESS UUID（回车沿用已有；输入已有 UUID 替换；输入 new 生成新的）" "$_def"
-		else
-			ask "VLESS UUID（回车自动生成；也可输入已有 UUID）" ''
-		fi
-		_v=$REPLY_VALUE
-		case "$_v" in
-		new | NEW)
-			VLESS_UUID=$(gen_uuid)
-			ok "已生成新的 VLESS UUID"
-			break
-			;;
-		'')
+		_def=$VLESS_UUID
+		if [ -z "$_def" ]; then _def=$DISCOVERED_UUID; fi
+		while :; do
 			if [ -n "$_def" ]; then
-				VLESS_UUID=$_def
-				ok "沿用已有 VLESS UUID"
+				ask "VLESS UUID（回车沿用已有；输入已有 UUID 替换；输入 new 生成新的）" "$_def"
 			else
+				ask "VLESS UUID（回车自动生成；也可输入已有 UUID）" ''
+			fi
+			_v=$REPLY_VALUE
+			case "$_v" in
+			new | NEW)
 				VLESS_UUID=$(gen_uuid)
 				ok "已生成新的 VLESS UUID"
+				break
+				;;
+			'')
+				if [ -n "$_def" ]; then
+					VLESS_UUID=$_def
+					ok "沿用已有 VLESS UUID"
+				else
+					VLESS_UUID=$(gen_uuid)
+					ok "已生成新的 VLESS UUID"
+				fi
+				break
+				;;
+			esac
+			if valid_uuid "$_v"; then
+				VLESS_UUID=$_v
+				break
 			fi
-			break
-			;;
-		esac
-		if valid_uuid "$_v"; then
-			VLESS_UUID=$_v
-			break
-		fi
-		warn "UUID 格式无效，应为 8-4-4-4-12 的十六进制"
-	done
+			warn "UUID 格式无效，应为 8-4-4-4-12 的十六进制"
+		done
+	fi
 
 	CERT_CHOICE=''
 	CERT_SRC_CERT=''
@@ -207,8 +220,13 @@ show_summary() {
 	else
 		printf '  Hysteria2：未启用（不创建监听与导出节点）\n'
 	fi
-	printf '  VLESS WS：127.0.0.1:%s%s，经 Cloudflare hostname %s\n' \
-		"$VLESS_WS_PORT" "$VLESS_WS_PATH" "$CF_HOSTNAME"
+	printf '  VLESS WS：'
+	if [ "$CF_ENABLED" = yes ]; then
+		printf '127.0.0.1:%s%s，经 Cloudflare hostname %s\n' \
+			"$VLESS_WS_PORT" "$VLESS_WS_PATH" "$CF_HOSTNAME"
+	else
+		printf '未启用（未选择 Cloudflare）\n'
+	fi
 	printf '  公网入口地址：%s；节点名前缀：%s\n' "$PUBLIC_ADDR" "$NODE_PREFIX"
 	printf '  凭据：Snell PSK %s；Hysteria2 密码 %s；VLESS UUID %s\n' \
 		"$(mask "$SNELL_PSK")" "$(mask "$HY2_PASSWORD")" "$(mask "$VLESS_UUID")"
@@ -216,8 +234,12 @@ show_summary() {
 	if [ "$HY2_ENABLED" = yes ]; then
 		printf '，UDP %s → %s/udp' "$UDP_OUT" "$UDP_IN"
 	fi
-	printf '\n  需要你在 Cloudflare Zero Trust 完成：%s 的 Service 设为 http://127.0.0.1:%s\n' \
-		"$CF_HOSTNAME" "$VLESS_WS_PORT"
+	if [ "$CF_ENABLED" = yes ]; then
+		printf '\n  需要你在 Cloudflare Zero Trust 完成：%s 的 Service 设为 http://127.0.0.1:%s\n' \
+			"$CF_HOSTNAME" "$VLESS_WS_PORT"
+	else
+		printf '\n  Cloudflare：本次不启用，无需配置 Tunnel 与公共 hostname\n'
+	fi
 	printf '  脚本不会替你修改厂商映射、Cloudflare 路由或 DNS。\n'
 }
 
@@ -252,22 +274,35 @@ prepare_and_apply() {
 	ensure_cert
 	install_singbox
 	stage_and_check_config
-	install_cloudflared
-	obtain_token
+	if [ "$CF_ENABLED" = yes ]; then
+		install_cloudflared
+		obtain_token
+	else
+		ok "Cloudflare 未启用：跳过 cloudflared 下载与 Tunnel token 获取"
+	fi
 
 	phase "应用"
 	stop_services
 	promote_singbox
-	promote_cloudflared
+	if [ "$CF_ENABLED" = yes ]; then
+		promote_cloudflared
+	fi
 	apply_config
 	state_save
 	install_services
+	disable_cloudflared
 
 	if ! start_services; then
 		rollback_and_die "服务启动失败"
 	fi
 	if ! verify_local; then
 		rollback_and_die "服务器自检未通过"
+	fi
+
+	if [ "$CF_ENABLED" != yes ]; then
+		ok "Cloudflare 未启用：跳过 Connector 检查"
+		TOKEN_NEW=''
+		return 0
 	fi
 
 	phase "检查 Cloudflare Connector"
@@ -295,7 +330,11 @@ prepare_and_apply() {
 
 finish() {
 	if ! enable_autostart; then
-		warn "登记开机自启失败，请手动执行：rc-update add $SINGBOX_SERVICE default && rc-update add $CF_SERVICE default"
+		if [ "$CF_ENABLED" = yes ]; then
+			warn "登记开机自启失败，请手动执行：rc-update add $SINGBOX_SERVICE default && rc-update add $CF_SERVICE default"
+		else
+			warn "登记开机自启失败，请手动执行：rc-update add $SINGBOX_SERVICE default"
+		fi
 	fi
 	export_clients
 
@@ -306,10 +345,15 @@ finish() {
 	if [ "$HY2_ENABLED" = yes ]; then
 		printf '，UDP %s → %s/udp' "$UDP_OUT" "$UDP_IN"
 	fi
-	printf '\n    2) Cloudflare Zero Trust：%s 的 Service 设为 http://127.0.0.1:%s\n' \
-		"$CF_HOSTNAME" "$VLESS_WS_PORT"
-	printf '    3) 用 Mihomo 与 Shadowrocket 做真实代理连通性测试\n'
-	printf '    4) 重启 VPS 后复检服务、监听与 Connector\n'
+	if [ "$CF_ENABLED" = yes ]; then
+		printf '\n    2) Cloudflare Zero Trust：%s 的 Service 设为 http://127.0.0.1:%s\n' \
+			"$CF_HOSTNAME" "$VLESS_WS_PORT"
+		printf '    3) 用 Mihomo 与 Shadowrocket 做真实代理连通性测试\n'
+		printf '    4) 重启 VPS 后复检服务、监听与 Connector\n'
+	else
+		printf '\n    2) 用 Mihomo 与 Shadowrocket 做真实代理连通性测试\n'
+		printf '    3) 重启 VPS 后复检服务与监听\n'
+	fi
 }
 
 main() {

@@ -34,23 +34,28 @@ sh ./deploy.sh
 | 权限 | root |
 | 终端 | 交互式 TTY（用于隐藏输入 token） |
 | 厂商面板 | 能把外部端口映射到本机内部端口；TCP 与 UDP 可使用相同或不同端口号 |
-| Cloudflare | 已创建 Tunnel 并拿到 token；已准备好一个公共 hostname |
+| Cloudflare | 可选。仅在交互提问中选择启用时需要：已创建 Tunnel 并拿到 token；已准备好一个公共 hostname |
 
 ## 交互流程
 
 顺序固定，第一个问题就是 UDP 开关：
 
 1. 是否启用 UDP Hysteria2？（首次安装默认 **否**）
-2. Snell TCP 内部端口（默认 `60004`；不得与 `10001/tcp` 冲突）
-3. Snell TCP 外部端口（必填，厂商面板映射）
-4. 仅当启用 Hysteria2：UDP 内部端口（默认 `60002`）、UDP 外部端口（必填）
-5. 公网入口地址（以厂商面板为准；脚本探测到的出口地址只作参考，不能替代入口地址）
-6. 节点名前缀
-7. Cloudflare 公共 hostname
-8. VLESS UUID（回车沿用已有 / 输入已有 UUID / 输入 `new` 生成新的）
+2. 是否启用 Cloudflare Tunnel（经 Cloudflare 的 VLESS WS 节点）？（默认 **是**；选否则跳过后面第 7、8 项与全部 cloudflared 步骤）
+3. Snell TCP 内部端口（默认 `60004`；不得与 `10001/tcp` 冲突）
+4. Snell TCP 外部端口（必填，厂商面板映射）
+5. 仅当启用 Hysteria2：UDP 内部端口（默认 `60002`）、UDP 外部端口（必填）
+6. 公网入口地址（以厂商面板为准；脚本探测到的出口地址只作参考，不能替代入口地址）
+7. 节点名前缀
+8. 仅当启用 Cloudflare：公共 hostname、VLESS UUID（回车沿用已有 / 输入已有 UUID / 输入 `new` 生成新的）
 9. 仅当启用 Hysteria2：TLS SNI 与证书来源（自签并导出指纹，或使用你提供的证书与私钥）
 
 随后打印脱敏摘要并要求确认；确认后才会备份、安装、校验、应用、自检、登记自启、生成导出。
+
+### 不启用 Cloudflare 时
+
+脚本不会下载或启用 cloudflared，不询问 hostname 与 UUID，不生成 VLESS WS 入站，也不导出 `-cf` 节点（节点数为 1 或 2），并跳过回环 WebSocket 与 Connector 检查。
+如果上一轮启用过、本次选择关闭，脚本会在事务内停掉 `cloudflared-tunnel`、把它移出 `default` 运行级别并删除其服务定义（回滚会恢复）；`/usr/local/bin/cloudflared` 与 `/etc/cloudflared/token` 保留不删。
 
 ## 部署结果
 
@@ -63,20 +68,20 @@ sh ./deploy.sh
 | `/root/sing-box/client-export/` | `clash.yaml`、`shadowrocket.txt`、`manual-fields.txt`（目录 0700，文件 0600） |
 | `/root/sing-box/backups/<时间戳>/` | 本次改动的备份与清单 |
 | `/root/sing-box/apply.journal` | 应用阶段日志（0600） |
-| `/usr/local/bin/cloudflared` | cloudflared 可执行文件 |
-| `/etc/cloudflared/token` | Tunnel token（目录 0700，文件 0600） |
-| `/etc/init.d/sing-box`、`/etc/init.d/cloudflared-tunnel` | OpenRC 服务定义 |
+| `/usr/local/bin/cloudflared` | cloudflared 可执行文件（仅启用 Cloudflare 时） |
+| `/etc/cloudflared/token` | Tunnel token（目录 0700，文件 0600；仅启用 Cloudflare 时） |
+| `/etc/init.d/sing-box`、`/etc/init.d/cloudflared-tunnel` | OpenRC 服务定义（后者仅启用 Cloudflare 时） |
 
 监听：
 
 - `TCP_IN/tcp`（Snell，服务端 `version: 5`，客户端 `version: 4`）
 - `UDP_IN/udp`（Hysteria2，仅启用时）
-- `127.0.0.1:10001/tcp`（VLESS WS，路径 `/cf`，仅供 cloudflared 回环访问）
+- `127.0.0.1:10001/tcp`（VLESS WS，路径 `/cf`，仅供 cloudflared 回环访问；仅启用 Cloudflare 时）
 
 ## 你必须手动完成的两件事
 
 1. **厂商面板端口映射**：把外部 TCP 端口映射到本机 `TCP_IN/tcp`；启用 Hysteria2 时再把外部 UDP 端口映射到 `UDP_IN/udp`。脚本不检测也不修改面板。
-2. **Cloudflare Zero Trust**：把公共 hostname 的 **Service URL 设为 `http://127.0.0.1:10001`**（不是 443，不是 44444）。
+2. **Cloudflare Zero Trust**（仅在启用 Cloudflare 时）：把公共 hostname 的 **Service URL 设为 `http://127.0.0.1:10001`**（不是 443，不是 44444）。
    - 客户端使用 `<hostname>:443`、TLS、SNI 与 WS Host 均为该 hostname、路径 `/cf`。
    - 如果该 hostname 以前指向 `44444`，或带有路径匹配规则，需要在后台自行修正。
    - cloudflared 到边缘走 HTTP/2；回环源站保持 HTTP + WebSocket；客户端到边缘是 TLS。
@@ -90,7 +95,7 @@ sh ./deploy.sh
 - `clash.yaml`：最小 Mihomo 配置，含 `PROXY` 选择组与 `MATCH,PROXY`
   - Snell：`type: snell`、`version: 4`、`udp: true`、`reuse: true`、端口为**外部** TCP 端口
   - Hysteria2：`skip-cert-verify: false` + `fingerprint`（证书 SHA256 指纹），不要改成跳过校验
-  - VLESS：`port: 443`、`tls: true`、`network: ws`、`ws-opts.path: /cf`、`headers.Host`
+  - VLESS（仅启用 Cloudflare 时）：`port: 443`、`tls: true`、`network: ws`、`ws-opts.path: /cf`、`headers.Host`
 - `shadowrocket.txt`：Snell（`version=4`）、Hysteria2（`pinSHA256`）、VLESS WS 分享链接
 - `manual-fields.txt`：等价的手填字段，含两种形式的证书指纹
 
@@ -110,6 +115,7 @@ sh ./deploy.sh
 - 事务保护在**备份完成后立即开启**，一直持续到自启登记与客户端导出全部成功才关闭：证书生成或覆盖、候选二进制、Tunnel token、配置、服务定义与自启状态的每一次写入都在回滚范围内；候选文件与工作目录在回滚时一律清除。
 - 应用阶段记录到 `apply.journal`；候选配置先 `sing-box check -c <候选>` 通过再原子替换。
 - 候选失败、服务起不来、本地监听不符、token 被明确拒绝，或自启登记与导出阶段出错时回滚受管改动；首次安装失败会撤销本次服务与自启登记。回滚会按备份记录停启服务，可能带来一次短暂中断。
+- 服务器自检里「找不到 sing-box 进程」与「回环 WebSocket 未返回 101」是**首次真实 VPS 部署**暴露的两个缺陷（详见 [`tests/README.md`](tests/README.md) 的真实环境测试记录）：前者是 `proc_pid` 只靠 `pgrep -x`/`pidof` 的进程名精确匹配，后者是 curl 收到 101 后因连接保持打开而超时（退出码 28）、状态码与 `|| printf '000'` 被拼成 `101000`。现已改为按 `/proc` + 实际二进制路径匹配 PID、按 `pid=` 记号精确核对监听归属、状态码与退出码分离，并在启动后做有限次数就绪重试（默认 10 次、间隔 1 秒）；**修复后尚未在真实 VPS 上复测**。
 - Connector 注册判定只采信**本次启动之后**产生的日志记录（行首 RFC3339 时间戳不早于启动时刻）：旧日志里的注册成功不会算作本次成功，旧日志里的鉴权失败也不会触发回滚；时间戳缺失或日志被截断时报告为「无法确认」，既不判定成功也不回滚。
 
 ## 秘密处理
@@ -138,6 +144,8 @@ Snell 服务端使用 `version: 5`、客户端使用 `version: 4`，依据是 si
 
 - 真实 Alpine 3.23 / BusyBox ash / OpenRC 上的安装、启动、自启与重启复检
 - 真实 NAT VPS 的端口映射、Cloudflare Connector 注册、外部客户端端到端转发
+- **首次真实 VPS 部署在服务器自检阶段失败并已回滚**（进程查找与回环 WebSocket 两处缺陷）；修复后**尚未复测**，真实 `/proc`、真实 curl 与 OpenRC 启动时序仍属待实测
+- 不启用 Cloudflare 的整条路径（本地只覆盖配置生成、导出与状态读写）
 - cgroup 128000000 字节上限下的内存表现（脚本只在 OpenRC 服务里设置了 `GOMEMLIMIT` / `GOGC` / `GODEBUG` 起始值，实测峰值待补）
 - Shadowrocket 真实 iOS 版本对 Snell 链接与 Hysteria2 `pinSHA256`（base64 还是十六进制）的解析
 - Mihomo 目标版本对 `clash.yaml` 的实际加载
