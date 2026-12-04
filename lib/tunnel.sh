@@ -2,8 +2,13 @@
 # token 只经 stdin 写入文件，不出现在 argv、环境变量、日志或导出文件中。
 
 CF_LOG_OFFSET=0
+CONNECTOR_START_EPOCH=0
 CONNECTOR_STATE=unknown
 TOKEN_CHANGED=no
+SCAN_FRESH_REG=''
+SCAN_FRESH_AUTH=''
+SCAN_UNVERIFIED=no
+TAIL_C_OK=unknown
 
 token_file_ok() {
 	[ -f "$CF_TOKEN_FILE" ] || return 1
@@ -68,42 +73,125 @@ obtain_token() {
 }
 
 record_log_offset() {
+	CONNECTOR_START_EPOCH=$(date +%s 2>/dev/null || printf '0')
+	case "$CONNECTOR_START_EPOCH" in
+	'' | *[!0-9]*) CONNECTOR_START_EPOCH=0 ;;
+	esac
 	if [ -f "$CF_LOG" ]; then
-		CF_LOG_OFFSET=$(wc -l < "$CF_LOG" 2>/dev/null | tr -d ' ')
+		CF_LOG_OFFSET=$(wc -c < "$CF_LOG" 2>/dev/null | tr -d ' ')
 	else
 		CF_LOG_OFFSET=0
 	fi
-	[ -n "$CF_LOG_OFFSET" ] || CF_LOG_OFFSET=0
+	case "$CF_LOG_OFFSET" in
+	'' | *[!0-9]*) CF_LOG_OFFSET=0 ;;
+	esac
 }
 
-# 返回 0 表示已注册；CONNECTOR_STATE 取 registered-http2 / registered / auth_failed / retrying / nolog
+# 解析行首 RFC3339 时间戳（可带小数秒）为 epoch；无法解析时返回非 0
+line_epoch() {
+	_ts=${1%% *}
+	case "$_ts" in
+	????-??-??T??:??:??.*Z) _ts="${_ts%%.*}Z" ;;
+	esac
+	case "$_ts" in
+	????-??-??T??:??:??Z) ;;
+	*) return 1 ;;
+	esac
+	_d=${_ts%T*}
+	_t=${_ts#*T}
+	_t=${_t%Z}
+	_e=$(date -u -d "$_d $_t" +%s 2>/dev/null) || return 1
+	case "$_e" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	printf '%s' "$_e"
+}
+
+# 扫描一段日志文本，把匹配到的记录按"是否属于本次启动"分开。
+# 只有行首时间戳不早于启动时刻的记录才算本次启动后产生；旧记录一律不采信。
+scan_log_region() {
+	SCAN_FRESH_REG=''
+	SCAN_FRESH_AUTH=''
+	SCAN_UNVERIFIED=no
+	[ -n "${1:-}" ] || return 0
+	_start=$CONNECTOR_START_EPOCH
+	while IFS= read -r _ln; do
+		case "$_ln" in
+		*'Registered tunnel connection'*) _cat=reg ;;
+		*'Unauthorized'* | *'unauthorized'* | *'failed to authenticate'* | *'invalid tunnel secret'* | *'Tunnel token is invalid'*) _cat=auth ;;
+		*) continue ;;
+		esac
+		_e=''
+		if [ "$_start" -gt 0 ]; then
+			_e=$(line_epoch "$_ln") || _e=''
+		fi
+		if [ -n "$_e" ] && [ "$_e" -ge "$_start" ]; then
+			if [ "$_cat" = reg ]; then
+				[ -n "$SCAN_FRESH_REG" ] || SCAN_FRESH_REG=$_ln
+			else
+				[ -n "$SCAN_FRESH_AUTH" ] || SCAN_FRESH_AUTH=$_ln
+			fi
+		else
+			SCAN_UNVERIFIED=yes
+		fi
+	done <<SHLII_LOG_EOF
+$1
+SHLII_LOG_EOF
+	return 0
+}
+
+# 返回 0 表示本次启动后已注册。
+# CONNECTOR_STATE 取 registered-http2 / registered / auth_failed / retrying / unverified / nolog
 check_connector() {
 	CONNECTOR_STATE=unknown
 	if [ ! -f "$CF_LOG" ]; then
 		CONNECTOR_STATE=nolog
 		return 1
 	fi
+	_offset=$CF_LOG_OFFSET
+	_saw_unverified=no
 	_deadline=$(( $(date +%s) + ${SHLII_CONNECTOR_TIMEOUT:-60} ))
 	while [ "$(date +%s)" -lt "$_deadline" ]; do
-		_recent=$(tail -n +$((CF_LOG_OFFSET + 1)) "$CF_LOG" 2>/dev/null || printf '')
-		if [ -z "$_recent" ]; then
-			_recent=$(tail -n 200 "$CF_LOG" 2>/dev/null || printf '')
+		_size=$(wc -c < "$CF_LOG" 2>/dev/null | tr -d ' ')
+		case "$_size" in
+		'' | *[!0-9]*) _size=0 ;;
+		esac
+		if [ "$_size" -lt "$_offset" ]; then
+			# 日志被截断或轮转，字节偏移失效；仍只按时间戳采信本次启动后的记录
+			_offset=0
 		fi
-		case "$_recent" in
-		*'Registered tunnel connection'*)
-			case "$_recent" in
+		if [ "$TAIL_C_OK" = unknown ]; then
+			if tail -c +1 /dev/null >/dev/null 2>&1; then
+				TAIL_C_OK=yes
+			else
+				TAIL_C_OK=no
+			fi
+		fi
+		if [ "$TAIL_C_OK" = yes ]; then
+			_recent=$(tail -c +$((_offset + 1)) "$CF_LOG" 2>/dev/null || printf '')
+		else
+			# 退化为整份读取；时间戳判定保证旧记录不会被误认为本次成功
+			_recent=$(cat "$CF_LOG" 2>/dev/null || printf '')
+		fi
+		scan_log_region "$_recent"
+		[ "$SCAN_UNVERIFIED" = no ] || _saw_unverified=yes
+		if [ -n "$SCAN_FRESH_AUTH" ]; then
+			CONNECTOR_STATE=auth_failed
+			return 1
+		fi
+		if [ -n "$SCAN_FRESH_REG" ]; then
+			case "$SCAN_FRESH_REG" in
 			*'protocol=http2'*) CONNECTOR_STATE=registered-http2 ;;
 			*) CONNECTOR_STATE=registered ;;
 			esac
 			return 0
-			;;
-		*'Unauthorized'* | *'unauthorized'* | *'failed to authenticate'* | *'invalid tunnel secret'* | *'Tunnel token is invalid'*)
-			CONNECTOR_STATE=auth_failed
-			return 1
-			;;
-		esac
+		fi
 		sleep 3
 	done
+	if [ "$_saw_unverified" = yes ]; then
+		CONNECTOR_STATE=unverified
+		return 1
+	fi
 	CONNECTOR_STATE=retrying
 	return 1
 }

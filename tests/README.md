@@ -19,20 +19,21 @@ sh tests/run-tests.sh
 | 3 | 首个问题是 UDP 开关、禁用后不再询问 UDP 端口、必填与非法输入重问、EOF 中止、无 TTY 时拒绝读取 token |
 | 4 | 受管状态 `managed.env` 读写往返、非法字符与未知键被忽略 |
 | 5 | 单机锁（重复运行被拒、残留锁被清理）、应用日志的未完成标记 |
-| 6 | 备份清单与回滚：文件恢复、原本不存在的文件被移除、被移走的旧二进制恢复 |
+| 6 | 备份清单与回滚：文件恢复、原本不存在的文件被移除、被移走的旧二进制恢复、候选文件与工作目录被清除、事务保护的开启与关闭时机 |
 | 7 | 生成的 sing-box 配置：JSON 合法性、Snell v5、VLESS 仅回环 + WS `/cf`、仅 direct 出站、启用/禁用 Hysteria2 |
 | 8 | 导出：`clash.yaml` 节点数为 2 或 3、Snell 客户端 `version: 4`、使用外部端口、Shadowrocket 链接可解码、Hysteria2 固定指纹且不跳过校验、导出中不含 token |
 | 9 | 默认沿用凭据，`--rotate` 才更换 |
 | 10 | token 经 stdin 落盘、不含尾部换行、权限位与复用判定 |
-| 11 | 既有配置审阅：卖家五入站识别与停用清单、UUID 只取自 VLESS WS 入站、未知入站与自定义出站/路由规则导致中止 |
-| 12 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
+| 11 | 既有配置审阅：卖家五入站识别与停用清单、UUID 只取自 VLESS WS 入站、未知入站与自定义出站/路由规则导致中止；多同类入站、多用户、白名单外自定义字段一律中止 |
+| 12 | Connector 注册判定：只采信本次启动后的记录，旧注册与旧鉴权失败都不误判，时间戳缺失或日志被截断时不判定为成功 |
+| 13 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
 
 ### 本次本地结果
 
 环境：Windows 11 + Git Bash（`sh` 为 GNU bash 5.2 POSIX 模式），未使用 WSL、未使用 Docker。
 
 ```
-结果：通过 120，失败 0，跳过 5
+结果：通过 131，失败 0，跳过 5
 ```
 
 跳过的 5 项及原因：
@@ -43,7 +44,9 @@ sh tests/run-tests.sh
 4. token 权限识别断言 —— 同上（依赖 0600 判定）。
 5. 既有配置审阅（第 11 组）—— 本机没有 `jq`；在 Alpine 上 `apk add jq` 后重跑即可覆盖。
 
-第 1～10、12 组在非 Windows 的 POSIX 环境（含 Alpine 的 BusyBox ash）应可全部执行；本次未在 Alpine 上运行，见下方待实测。
+第 11 组另外用一份临时下载的 jq 1.7.1（未入库、已删除）单独跑过一遍：夹具与新增的多同类入站 / 多用户 / 自定义字段夹具共 16 项断言全部通过。这只验证了 jq 表达式本身，不代表 Alpine 上的最终结果。
+
+第 1～10、12、13 组在非 Windows 的 POSIX 环境（含 Alpine 的 BusyBox ash）应可全部执行；本次未在 Alpine 上运行，见下方待实测。
 
 ## 待实测清单（必须在真实 Alpine 3.23 NAT VPS 上完成）
 
@@ -65,6 +68,7 @@ sh tests/run-tests.sh
 | 仅改外部端口 | 只更新导出与受管参数，配置与服务不变 | 待实测 |
 | 关闭后再启用 Hysteria2 | 关闭后监听与导出节点消失；启用后恢复 | 待实测 |
 | 未知自定义配置 | 脚本中止且不做任何改动，输出可操作原因 | 待实测 |
+| 多同类入站 / 多用户 / 白名单外字段 | 脚本中止且不做任何改动，原因里点名具体入站、用户数或字段名 | 待实测 |
 | 两个实例并发 | 第二个实例被拒绝 | 待实测 |
 | 失败与回滚 | 下载失败、摘要不符、候选配置非法、服务起不来、token 被拒、应用中断；文件、权限、服务状态与运行级别均恢复，退出码与日志能定位阶段 | 待实测 |
 | 秘密不外泄 | 进程参数、正常输出、失败日志、CI 产物中均无 token 与凭据 | 待实测 |
@@ -83,5 +87,8 @@ sh tests/run-tests.sh
 - `legacy-with-vless-ws.json`：卖家入站 + 既有 VLESS WS，用于验证 UUID 只取自 WS 入站
 - `unknown-inbound.json`：含无法识别的入站类型
 - `custom-outbound-and-rules.json`：含非 direct 出站与自定义路由规则
+- `two-snell-v5.json`：两个 Snell v5 入站，用于验证多同类入站会中止
+- `hy2-two-users.json`：Hysteria2 两个用户，用于验证多用户会中止
+- `snell-custom-fields.json`：Snell v5 带 `network` / `obfs` 等白名单外字段，用于验证自定义字段会中止
 - `managed.env.sample`：受管状态样例
 - `token.sample`：虚构 token

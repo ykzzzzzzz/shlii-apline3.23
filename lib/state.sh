@@ -110,6 +110,9 @@ backup_begin() {
 
 manifest_add() { printf '%s\n' "$*" >> "$BACKUP_DIR/manifest"; }
 
+# 候选文件与工作目录不属于变更前状态：登记为 absent，回滚时直接清除
+backup_mark_transient() { manifest_add "absent $1"; }
+
 backup_capture() {
 	_p=$1
 	if [ -e "$_p" ]; then
@@ -202,7 +205,7 @@ rollback_apply() {
 			if [ -f "$BACKUP_DIR/$_b" ]; then mv -f "$BACKUP_DIR/$_b" "$_a" 2>/dev/null || true; fi
 			;;
 		absent)
-			rm -f "$_a"
+			rm -rf "$_a"
 			;;
 		esac
 	done < "$BACKUP_DIR/manifest"

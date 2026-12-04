@@ -269,6 +269,45 @@ if [ -e "$TMP/binfile" ]; then fail "移走的文件应暂时不存在"; else pa
 rollback_apply >/dev/null 2>&1
 check_eq old-binary "$(cat "$TMP/binfile")" "旧二进制被恢复"
 
+# 候选文件与工作目录不属于变更前状态：回滚时必须清除
+printf 'candidate\n' > "$TMP/candidate.bin"
+mkdir -p "$TMP/workdir"
+printf 'leftover\n' > "$TMP/workdir/leftover"
+backup_begin
+backup_capture "$CONF_FILE"
+backup_mark_transient "$TMP/candidate.bin"
+backup_mark_transient "$TMP/workdir"
+printf 'new-candidate\n' > "$TMP/candidate.bin"
+rollback_apply >/dev/null 2>&1
+if [ -e "$TMP/candidate.bin" ]; then
+	fail "候选文件应在回滚时被清除"
+else
+	pass "候选文件在回滚时被清除"
+fi
+if [ -e "$TMP/workdir" ]; then
+	fail "工作目录应在回滚时被清除"
+else
+	pass "工作目录在回滚时被清除"
+fi
+
+# 事务保护必须在备份之后、任何写操作之前开启
+_p1=$(grep -n 'APPLY_ACTIVE=yes' "$REPO_DIR/deploy.sh" | head -n 1 | cut -d: -f1)
+_p2=$(grep -n 'resolve_credentials' "$REPO_DIR/deploy.sh" | head -n 1 | cut -d: -f1)
+_p3=$(grep -n 'ensure_cert' "$REPO_DIR/deploy.sh" | head -n 1 | cut -d: -f1)
+_p4=$(grep -n 'obtain_token' "$REPO_DIR/deploy.sh" | head -n 1 | cut -d: -f1)
+if [ -n "$_p1" ] && [ -n "$_p2" ] && [ "$_p1" -lt "$_p2" ] && [ "$_p1" -lt "$_p3" ] && [ "$_p1" -lt "$_p4" ]; then
+	pass "事务保护在备份完成后、凭据/证书/token 写入之前开启"
+else
+	fail "事务保护开启时机过早或过晚（APPLY_ACTIVE=$_p1 resolve=$_p2 cert=$_p3 token=$_p4）"
+fi
+_p5=$(grep -n '^	finish$' "$REPO_DIR/deploy.sh" | head -n 1 | cut -d: -f1)
+_p6=$(grep -n 'APPLY_ACTIVE=no' "$REPO_DIR/deploy.sh" | tail -n 1 | cut -d: -f1)
+if [ -n "$_p5" ] && [ -n "$_p6" ] && [ "$_p5" -lt "$_p6" ]; then
+	pass "事务保护持续到导出完成之后才关闭"
+else
+	fail "事务保护应在 finish 之后才关闭（finish=$_p5 关闭=$_p6）"
+fi
+
 printf '\n[7] 配置生成\n'
 state_defaults
 TCP_IN=60004
@@ -426,6 +465,12 @@ TOKEN_NEW=''
 
 printf '\n[11] 既有配置审阅\n'
 if command -v jq >/dev/null 2>&1; then
+	# 夹具里的证书路径是生产默认值；测试用的 BASE_DIR 不同，这里显式对齐后再审阅
+	_cert=$CERT_FILE
+	_key=$KEY_FILE
+	CERT_FILE=/root/sing-box/conf/tls-cert.pem
+	KEY_FILE=/root/sing-box/conf/tls-key.pem
+
 	if classify_config "$TESTS_DIR/fixtures/seller-sb6-config.json" >/dev/null 2>&1; then
 		pass "卖家五入站配置可被识别"
 	else
@@ -438,6 +483,11 @@ if command -v jq >/dev/null 2>&1; then
 	check_eq FIXTURE_SNELL_V5_PSK_DO_NOT_USE "$DISCOVERED_SNELL_PSK" "沿用 Snell v5 的 PSK"
 	check_eq FIXTURE_HY2_PASSWORD_DO_NOT_USE "$DISCOVERED_HY2_PASSWORD" "沿用 Hysteria2 密码"
 	check_eq hy2.example.com "$DISCOVERED_HY2_SNI" "沿用 Hysteria2 SNI"
+	if printf '%s' "$MIGRATION_NOTES" | grep -q '0.0.0.0'; then
+		pass "监听地址变更被明确告知"
+	else
+		fail "监听地址变更未被告知"
+	fi
 
 	classify_config "$TESTS_DIR/fixtures/legacy-with-vless-ws.json" >/dev/null 2>&1
 	check_eq 33333333-3333-4333-8333-333333333333 "$DISCOVERED_UUID" "UUID 取自 VLESS WS 入站"
@@ -455,11 +505,103 @@ if command -v jq >/dev/null 2>&1; then
 	else
 		pass "自定义出站或路由规则导致中止"
 	fi
+
+	# 多同类入站、多用户、自定义字段必须中止，不能静默只保留第一个凭据
+	if classify_config "$TESTS_DIR/fixtures/two-snell-v5.json" >/dev/null 2>&1; then
+		fail "多个 Snell v5 入站应导致中止"
+	else
+		pass "多个 Snell v5 入站导致中止"
+	fi
+	if printf '%s' "$MIGRATION_UNKNOWN" | grep -q 'Snell v5'; then
+		pass "多同类入站给出原因"
+	else
+		fail "多同类入站未给出原因：$MIGRATION_UNKNOWN"
+	fi
+
+	if classify_config "$TESTS_DIR/fixtures/hy2-two-users.json" >/dev/null 2>&1; then
+		fail "多用户 Hysteria2 应导致中止"
+	else
+		pass "多用户 Hysteria2 导致中止"
+	fi
+	if printf '%s' "$MIGRATION_UNKNOWN" | grep -q '用户'; then
+		pass "多用户入站给出原因"
+	else
+		fail "多用户入站未给出原因：$MIGRATION_UNKNOWN"
+	fi
+
+	if classify_config "$TESTS_DIR/fixtures/snell-custom-fields.json" >/dev/null 2>&1; then
+		fail "自定义字段应导致中止"
+	else
+		pass "自定义字段导致中止"
+	fi
+	if printf '%s' "$MIGRATION_UNKNOWN" | grep -q 'network'; then
+		pass "自定义字段名被列出"
+	else
+		fail "自定义字段名未被列出：$MIGRATION_UNKNOWN"
+	fi
+
+	CERT_FILE=$_cert
+	KEY_FILE=$_key
 else
 	skip "缺少 jq，跳过既有配置审阅测试（Alpine 上可用 apk add jq 后重跑）"
 fi
 
-printf '\n[12] 仓库自检\n'
+printf '\n[12] Connector 注册判定（只采信本次启动后的记录）\n'
+if date -u -d '@0' '+%Y-%m-%dT%H:%M:%SZ' >/dev/null 2>&1; then
+	_cflog=$CF_LOG
+	CF_LOG="$TMP/cf-connector.log"
+	SHLII_CONNECTOR_TIMEOUT=2
+	_old=$(date -u -d "@$(( $(date +%s) - 7200 ))" '+%Y-%m-%dT%H:%M:%SZ')
+
+	printf '%s INF Registered tunnel connection protocol=http2\n' "$_old" > "$CF_LOG"
+	record_log_offset
+	if check_connector >/dev/null 2>&1; then
+		fail "旧日志中的注册记录不应判定为成功"
+	else
+		pass "旧日志中的注册记录不会被判定为成功"
+	fi
+
+	printf '%s INF Starting tunnel\n' "$_old" > "$CF_LOG"
+	record_log_offset
+	printf '%s INF Registered tunnel connection protocol=http2\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$CF_LOG"
+	if check_connector >/dev/null 2>&1; then
+		pass "本次启动后的注册记录判定为成功"
+	else
+		fail "本次启动后的注册记录未被识别（状态 $CONNECTOR_STATE）"
+	fi
+	check_eq registered-http2 "$CONNECTOR_STATE" "识别出 http2 协议"
+
+	printf '%s ERR Unauthorized\n' "$_old" > "$CF_LOG"
+	record_log_offset
+	printf '%s INF Starting tunnel\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$CF_LOG"
+	check_connector >/dev/null 2>&1
+	check_eq retrying "$CONNECTOR_STATE" "旧鉴权失败不会触发 auth_failed"
+
+	printf '%s INF Starting tunnel\n' "$_old" > "$CF_LOG"
+	record_log_offset
+	printf '%s ERR Unauthorized\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$CF_LOG"
+	check_connector >/dev/null 2>&1
+	check_eq auth_failed "$CONNECTOR_STATE" "本次鉴权失败识别为 auth_failed"
+
+	printf '%s INF Starting tunnel\n' "$_old" > "$CF_LOG"
+	record_log_offset
+	printf 'INF Registered tunnel connection protocol=http2\n' >> "$CF_LOG"
+	check_connector >/dev/null 2>&1
+	check_eq unverified "$CONNECTOR_STATE" "没有时间戳的记录不判定为成功"
+
+	# 日志被截断或轮转导致字节偏移失效时，旧记录同样不能算作本次成功
+	printf '%s INF Registered tunnel connection protocol=http2\n' "$_old" > "$CF_LOG"
+	CF_LOG_OFFSET=999999
+	CONNECTOR_START_EPOCH=$(date +%s)
+	check_connector >/dev/null 2>&1
+	check_eq unverified "$CONNECTOR_STATE" "偏移失效后旧记录不判定为成功"
+
+	CF_LOG=$_cflog
+else
+	skip "当前 date 不支持 -d @epoch，跳过 Connector 时间戳测试"
+fi
+
+printf '\n[13] 仓库自检\n'
 if grep -rn 'set -x' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" >/dev/null 2>&1; then
 	fail "脚本不应开启 set -x（会泄露凭据）"
 else

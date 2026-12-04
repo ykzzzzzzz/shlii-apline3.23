@@ -32,6 +32,9 @@ usage() {
 流程：只读预检 → 既有部署审阅 → 交互提问 → 摘要确认 → 备份 → 准备并校验候选
       → 应用 → 服务器自检 → 登记开机自启 → 生成本机客户端导出
 
+备份完成后即进入事务保护：此后对证书、候选二进制、Tunnel token、配置、服务定义与
+自启状态的每一处修改都在回滚范围内，直到整次部署成功结束才关闭保护。
+
 脚本不会修改厂商面板端口映射，也不会修改 Cloudflare 路由或 DNS。
 EOF
 }
@@ -42,6 +45,7 @@ cleanup() {
 	fi
 	CLEANED=yes
 	restore_tty
+	TOKEN_NEW=''
 	if [ "$APPLY_ACTIVE" = yes ]; then
 		warn "应用阶段未完成，正在回滚受管改动…"
 		rollback_apply || warn "回滚未完全成功，请检查 $BACKUP_DIR"
@@ -230,7 +234,19 @@ prepare_and_apply() {
 	backup_capture "/etc/init.d/$SINGBOX_SERVICE"
 	backup_capture "/etc/init.d/$CF_SERVICE"
 	backup_record_services
+	# 候选文件与工作目录不属于变更前状态：回滚时一律清除
+	backup_mark_transient "$BIN_PATH.candidate"
+	backup_mark_transient "$CLOUDFLARED_BIN.candidate"
+	backup_mark_transient "$CANDIDATE_CONF"
+	backup_mark_transient "$WORK_DIR"
+	backup_mark_transient "$CF_TOKEN_FILE.tmp.$$"
+	backup_mark_transient "$CF_TOKEN_FILE.tmp.$$.2"
 	ok "备份目录：$BACKUP_DIR"
+
+	# 备份一完成就开启事务保护：证书、候选二进制、Tunnel token、配置与服务状态
+	# 之后的每一次写入都在回滚范围内，直到整次部署成功结束才关闭。
+	APPLY_ACTIVE=yes
+	journal_write apply begin
 
 	resolve_credentials
 	ensure_cert
@@ -240,8 +256,6 @@ prepare_and_apply() {
 	obtain_token
 
 	phase "应用"
-	APPLY_ACTIVE=yes
-	journal_write apply begin
 	stop_services
 	promote_singbox
 	promote_cloudflared
@@ -267,15 +281,16 @@ prepare_and_apply() {
 		nolog)
 			warn "未找到 $CF_LOG，无法确认 Connector 注册状态；服务保持运行，可稍后查看日志"
 			;;
+		unverified)
+			warn "日志中存在注册或鉴权记录，但无法确认是否属于本次启动（时间戳缺失或早于启动时刻）；不做成功判定，也不回滚。请人工检查 $CF_LOG。"
+			;;
 		*)
-			warn "限时内未观察到 Connector 注册（状态：$CONNECTOR_STATE）。这可能是网络或 Cloudflare 侧问题，不代表本机配置损坏；服务保持运行，可稍后重试。"
+			warn "限时内未观察到本次启动后的 Connector 注册（状态：$CONNECTOR_STATE）。这可能是网络或 Cloudflare 侧问题，不代表本机配置损坏；服务保持运行，可稍后重试。"
 			;;
 		esac
 	fi
 
 	TOKEN_NEW=''
-	journal_write apply done
-	APPLY_ACTIVE=no
 }
 
 finish() {
@@ -318,6 +333,8 @@ main() {
 
 	prepare_and_apply
 	finish
+	journal_write apply done
+	APPLY_ACTIVE=no
 }
 
 trap cleanup EXIT

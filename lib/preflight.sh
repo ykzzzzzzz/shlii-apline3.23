@@ -4,11 +4,27 @@ MIGRATION_KIND=none
 MIGRATION_MANAGED=''
 MIGRATION_DISABLED=''
 MIGRATION_UNKNOWN=''
+MIGRATION_NOTES=''
 DISABLED_PORTS=''
 DISCOVERED_SNELL_PSK=''
 DISCOVERED_HY2_PASSWORD=''
 DISCOVERED_HY2_SNI=''
 DISCOVERED_UUID=''
+
+# 受管入站的字段白名单：本脚本会重写这些入站，白名单之外的字段无法保留，
+# 一旦出现就中止迁移，交由人工处理，不做静默丢弃。
+SNELL_KEYS='["type","tag","listen","listen_port","version","psk"]'
+HY2_KEYS='["type","tag","listen","listen_port","users","ignore_client_bandwidth","tls"]'
+HY2_USER_KEYS='["name","password"]'
+HY2_TLS_KEYS='["enabled","server_name","alpn","certificate_path","key_path"]'
+VLESS_KEYS='["type","tag","listen","listen_port","users","transport"]'
+VLESS_USER_KEYS='["name","uuid"]'
+VLESS_TRANSPORT_KEYS='["type","path"]'
+
+_mig_note() {
+	MIGRATION_NOTES="$MIGRATION_NOTES
+  $1"
+}
 
 preflight_run() {
 	phase "预检（只读）"
@@ -113,12 +129,168 @@ report_existing() {
 	printf '%s\n' "$_table" | sed 's/^/    /'
 }
 
+_mig_count() {
+	jq -r "[.inbounds[]? | select($2)] | length" "$1" 2>/dev/null
+}
+
+_mig_user_count() {
+	jq -r "first(.inbounds[]? | select($2) | ((.users // []) | length)) // 0" "$1" 2>/dev/null
+}
+
+_mig_value() {
+	jq -r "first(.inbounds[]? | select($2) | $3) // \"\"" "$1" 2>/dev/null
+}
+
+# $4 为取值路径：入站本身用 "."，用户用 ".users[]"，TLS 用 "(.tls // {})"，传输用 "(.transport // {})"
+_mig_extra_keys() {
+	jq -r --argjson allow "$3" "[.inbounds[]? | select($2) | ($4 | (keys_unsorted - \$allow))] | add // [] | .[]" "$1" 2>/dev/null
+}
+
+_mig_check_extra() {
+	_x=$(_mig_extra_keys "$1" "$2" "$3" "$4") || {
+		MIGRATION_UNKNOWN="无法审阅既有 $5 的字段"
+		return 1
+	}
+	if [ -n "$_x" ]; then
+		MIGRATION_UNKNOWN="既有 $5 含有本脚本不支持的自定义字段：$(printf '%s' "$_x" | tr '\n' ' ')"
+		return 1
+	fi
+	return 0
+}
+
+# 严格审计受管入站。多同类入站、多用户、白名单外的自定义字段一律中止，
+# 绝不用"只保留第一个凭据"的方式静默重建单用户配置。
+mig_audit_config() {
+	_cfg=$1
+	_sel_snell='.type == "snell" and (.version // 0) == 5'
+	_sel_hy2='.type == "hysteria2"'
+	_sel_ws='.type == "vless" and (.transport.type? // "") == "ws"'
+
+	_snell_n=$(_mig_count "$_cfg" "$_sel_snell") || {
+		MIGRATION_UNKNOWN="无法统计既有 Snell v5 入站数量"
+		return 1
+	}
+	_hy2_n=$(_mig_count "$_cfg" "$_sel_hy2") || {
+		MIGRATION_UNKNOWN="无法统计既有 Hysteria2 入站数量"
+		return 1
+	}
+	_ws_n=$(_mig_count "$_cfg" "$_sel_ws") || {
+		MIGRATION_UNKNOWN="无法统计既有 VLESS WS 入站数量"
+		return 1
+	}
+
+	[ "$_snell_n" -le 1 ] || {
+		MIGRATION_UNKNOWN="既有配置存在 $_snell_n 个 Snell v5 入站；多同类入站无法安全合并，请人工处理"
+		return 1
+	}
+	[ "$_hy2_n" -le 1 ] || {
+		MIGRATION_UNKNOWN="既有配置存在 $_hy2_n 个 Hysteria2 入站；多同类入站无法安全合并，请人工处理"
+		return 1
+	}
+	[ "$_ws_n" -le 1 ] || {
+		MIGRATION_UNKNOWN="既有配置存在 $_ws_n 个 VLESS WS 入站；多同类入站无法安全合并，请人工处理"
+		return 1
+	}
+
+	if [ "$_snell_n" -eq 1 ]; then
+		_mig_check_extra "$_cfg" "$_sel_snell" "$SNELL_KEYS" "." "Snell v5 入站" || return 1
+		jq -e 'first(.inbounds[]? | select(.type == "snell" and (.version // 0) == 5) | (.psk | type == "string" and length > 0)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 Snell v5 入站缺少可用的 psk，无法无损迁移"
+			return 1
+		}
+		_l=$(_mig_value "$_cfg" "$_sel_snell" '.listen') || {
+			MIGRATION_UNKNOWN="无法读取既有 Snell v5 入站的 listen"
+			return 1
+		}
+		if [ -n "$_l" ] && [ "$_l" != 0.0.0.0 ]; then
+			_mig_note "Snell v5 监听地址 $_l 将统一改为 0.0.0.0"
+		fi
+	fi
+
+	if [ "$_hy2_n" -eq 1 ]; then
+		_mig_check_extra "$_cfg" "$_sel_hy2" "$HY2_KEYS" "." "Hysteria2 入站" || return 1
+		_u=$(_mig_user_count "$_cfg" "$_sel_hy2") || {
+			MIGRATION_UNKNOWN="无法读取既有 Hysteria2 入站的用户数量"
+			return 1
+		}
+		[ "$_u" -eq 1 ] || {
+			MIGRATION_UNKNOWN="既有 Hysteria2 入站包含 $_u 个用户；多用户配置无法自动迁移，请人工处理"
+			return 1
+		}
+		_mig_check_extra "$_cfg" "$_sel_hy2" "$HY2_USER_KEYS" ".users[]" "Hysteria2 用户" || return 1
+		jq -e 'first(.inbounds[]? | select(.type == "hysteria2") | (.users[0].password | type == "string" and length > 0)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 Hysteria2 入站缺少可用的用户密码，无法无损迁移"
+			return 1
+		}
+		jq -e 'first(.inbounds[]? | select(.type == "hysteria2") | (.tls.enabled == true)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 Hysteria2 入站未启用 TLS；本脚本只生成启用 TLS 的配置，请人工处理"
+			return 1
+		}
+		_mig_check_extra "$_cfg" "$_sel_hy2" "$HY2_TLS_KEYS" "(.tls // {})" "Hysteria2 TLS" || return 1
+		jq -e --arg c "$CERT_FILE" --arg k "$KEY_FILE" 'first(.inbounds[]? | select(.type == "hysteria2") | (.tls.certificate_path == $c and .tls.key_path == $k)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 Hysteria2 证书路径与本脚本管理的 $CERT_FILE / $KEY_FILE 不一致；换证书会让已固定指纹的客户端失效，请人工处理"
+			return 1
+		}
+		jq -e 'first(.inbounds[]? | select(.type == "hysteria2") | ((.tls.alpn // ["h3"]) == ["h3"])) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 Hysteria2 的 alpn 与本脚本使用的 h3 不一致，请人工处理"
+			return 1
+		}
+		jq -e 'first(.inbounds[]? | select(.type == "hysteria2") | (.ignore_client_bandwidth == null or .ignore_client_bandwidth == true)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 Hysteria2 关闭了 ignore_client_bandwidth，与本脚本生成的配置不一致，请人工处理"
+			return 1
+		}
+		_l=$(_mig_value "$_cfg" "$_sel_hy2" '.listen') || {
+			MIGRATION_UNKNOWN="无法读取既有 Hysteria2 入站的 listen"
+			return 1
+		}
+		if [ -n "$_l" ] && [ "$_l" != 0.0.0.0 ]; then
+			_mig_note "Hysteria2 监听地址 $_l 将统一改为 0.0.0.0"
+		fi
+	fi
+
+	if [ "$_ws_n" -eq 1 ]; then
+		_mig_check_extra "$_cfg" "$_sel_ws" "$VLESS_KEYS" "." "VLESS WS 入站" || return 1
+		_u=$(_mig_user_count "$_cfg" "$_sel_ws") || {
+			MIGRATION_UNKNOWN="无法读取既有 VLESS WS 入站的用户数量"
+			return 1
+		}
+		[ "$_u" -eq 1 ] || {
+			MIGRATION_UNKNOWN="既有 VLESS WS 入站包含 $_u 个用户；多用户配置无法自动迁移，请人工处理"
+			return 1
+		}
+		_mig_check_extra "$_cfg" "$_sel_ws" "$VLESS_USER_KEYS" ".users[]" "VLESS WS 用户" || return 1
+		jq -e 'first(.inbounds[]? | select(.type == "vless" and (.transport.type? // "") == "ws") | (.users[0].uuid | type == "string" and length > 0)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 VLESS WS 入站缺少可用的 UUID，无法无损迁移"
+			return 1
+		}
+		_mig_check_extra "$_cfg" "$_sel_ws" "$VLESS_TRANSPORT_KEYS" "(.transport // {})" "VLESS WS transport" || return 1
+		jq -e --argjson want "$VLESS_WS_PORT" 'first(.inbounds[]? | select(.type == "vless" and (.transport.type? // "") == "ws") | (.listen_port == $want)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 VLESS WS 端口与本脚本固定的 $VLESS_WS_PORT 不一致；改动会让现有 Cloudflare 路由失效，请人工处理"
+			return 1
+		}
+		jq -e --arg want "$VLESS_WS_PATH" 'first(.inbounds[]? | select(.type == "vless" and (.transport.type? // "") == "ws") | (.transport.path == $want)) // false' "$_cfg" >/dev/null 2>&1 || {
+			MIGRATION_UNKNOWN="既有 VLESS WS 路径与本脚本固定的 $VLESS_WS_PATH 不一致；改动会让现有 Cloudflare 路由失效，请人工处理"
+			return 1
+		}
+		_l=$(_mig_value "$_cfg" "$_sel_ws" '.listen') || {
+			MIGRATION_UNKNOWN="无法读取既有 VLESS WS 入站的 listen"
+			return 1
+		}
+		if [ -n "$_l" ] && [ "$_l" != 127.0.0.1 ]; then
+			_mig_note "VLESS WS 监听地址 $_l 将收紧为仅回环 127.0.0.1"
+		fi
+	fi
+
+	return 0
+}
+
 # 审阅既有配置；返回 0 表示可继续，非 0 时 MIGRATION_UNKNOWN 给出原因
 classify_config() {
 	MIGRATION_KIND=none
 	MIGRATION_MANAGED=''
 	MIGRATION_DISABLED=''
 	MIGRATION_UNKNOWN=''
+	MIGRATION_NOTES=''
 	DISABLED_PORTS=''
 	DISCOVERED_SNELL_PSK=''
 	DISCOVERED_HY2_PASSWORD=''
@@ -215,6 +387,10 @@ classify_config() {
 		MIGRATION_KIND=seller
 	fi
 
+	if ! mig_audit_config "$_cfg"; then
+		return 1
+	fi
+
 	DISCOVERED_SNELL_PSK=$(jq -r 'first(.inbounds[]? | select(.type == "snell" and (.version // 0) == 5) | .psk) // ""' "$_cfg")
 	DISCOVERED_HY2_PASSWORD=$(jq -r 'first(.inbounds[]? | select(.type == "hysteria2") | .users[0].password) // ""' "$_cfg")
 	DISCOVERED_HY2_SNI=$(jq -r 'first(.inbounds[]? | select(.type == "hysteria2") | .tls.server_name) // ""' "$_cfg")
@@ -251,6 +427,9 @@ discover_existing() {
 
 	if [ -n "$MIGRATION_MANAGED" ]; then
 		printf '  将保留并重写为受管入站：%s\n' "$MIGRATION_MANAGED"
+	fi
+	if [ -n "$MIGRATION_NOTES" ]; then
+		printf '  迁移时会发生的受管变更：%s\n' "$MIGRATION_NOTES"
 	fi
 	if [ -n "$MIGRATION_DISABLED" ]; then
 		printf '  将停用的既有入站：%s\n' "$MIGRATION_DISABLED"

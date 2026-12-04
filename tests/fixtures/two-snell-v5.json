@@ -1,0 +1,23 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    {
+      "type": "snell",
+      "tag": "snell-in-a",
+      "listen": "::",
+      "listen_port": 60004,
+      "version": 5,
+      "psk": "FIXTURE_SNELL_V5_PSK_A_DO_NOT_USE"
+    },
+    {
+      "type": "snell",
+      "tag": "snell-in-b",
+      "listen": "::",
+      "listen_port": 60006,
+      "version": 5,
+      "psk": "FIXTURE_SNELL_V5_PSK_B_DO_NOT_USE"
+    }
+  ],
+  "outbounds": [ { "type": "direct", "tag": "direct" } ],
+  "route": { "final": "direct" }
+}

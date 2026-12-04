@@ -1,0 +1,25 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "hy2-in",
+      "listen": "::",
+      "listen_port": 60002,
+      "users": [
+        { "name": "default", "password": "FIXTURE_HY2_PASSWORD_A_DO_NOT_USE" },
+        { "name": "guest", "password": "FIXTURE_HY2_PASSWORD_B_DO_NOT_USE" }
+      ],
+      "ignore_client_bandwidth": true,
+      "tls": {
+        "enabled": true,
+        "server_name": "hy2.example.com",
+        "alpn": [ "h3" ],
+        "certificate_path": "/root/sing-box/conf/tls-cert.pem",
+        "key_path": "/root/sing-box/conf/tls-key.pem"
+      }
+    }
+  ],
+  "outbounds": [ { "type": "direct", "tag": "direct" } ],
+  "route": { "final": "direct" }
+}
