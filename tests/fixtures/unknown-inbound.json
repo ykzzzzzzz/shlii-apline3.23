@@ -1,0 +1,19 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    {
+      "type": "trojan",
+      "tag": "trojan-in",
+      "listen": "::",
+      "listen_port": 60010,
+      "users": [ { "name": "default", "password": "FIXTURE_TROJAN_PASSWORD_DO_NOT_USE" } ],
+      "tls": {
+        "enabled": true,
+        "certificate_path": "/root/sing-box/conf/tls-cert.pem",
+        "key_path": "/root/sing-box/conf/tls-key.pem"
+      }
+    }
+  ],
+  "outbounds": [ { "type": "direct", "tag": "direct" } ],
+  "route": { "final": "direct" }
+}

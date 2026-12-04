@@ -1,0 +1,81 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "dns": {
+    "servers": [ { "type": "local", "tag": "dns-local" } ],
+    "final": "dns-local",
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-in",
+      "listen": "::",
+      "listen_port": 60001,
+      "users": [
+        { "name": "default", "uuid": "11111111-1111-4111-8111-111111111111", "flow": "xtls-rprx-vision" }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.com",
+        "reality": {
+          "enabled": true,
+          "private_key": "FIXTURE_REALITY_PRIVATE_KEY_DO_NOT_USE",
+          "short_id": [ "0123abcd" ]
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-in",
+      "listen": "::",
+      "listen_port": 60002,
+      "users": [ { "name": "default", "password": "FIXTURE_HY2_PASSWORD_DO_NOT_USE" } ],
+      "ignore_client_bandwidth": true,
+      "tls": {
+        "enabled": true,
+        "server_name": "hy2.example.com",
+        "alpn": [ "h3" ],
+        "certificate_path": "/root/sing-box/conf/tls-cert.pem",
+        "key_path": "/root/sing-box/conf/tls-key.pem"
+      }
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic-in",
+      "listen": "::",
+      "listen_port": 60003,
+      "users": [
+        { "name": "default", "uuid": "22222222-2222-4222-8222-222222222222", "password": "FIXTURE_TUIC_PASSWORD_DO_NOT_USE" }
+      ],
+      "congestion_control": "bbr",
+      "tls": {
+        "enabled": true,
+        "server_name": "tuic.example.com",
+        "alpn": [ "h3" ],
+        "certificate_path": "/root/sing-box/conf/tls-cert.pem",
+        "key_path": "/root/sing-box/conf/tls-key.pem"
+      }
+    },
+    {
+      "type": "snell",
+      "tag": "snell-in",
+      "listen": "::",
+      "listen_port": 60004,
+      "version": 5,
+      "psk": "FIXTURE_SNELL_V5_PSK_DO_NOT_USE"
+    },
+    {
+      "type": "snell",
+      "tag": "snell-v6-in",
+      "listen": "::",
+      "listen_port": 60005,
+      "version": 6,
+      "psk": "FIXTURE_SNELL_V6_PSK_DO_NOT_USE"
+    }
+  ],
+  "outbounds": [ { "type": "direct", "tag": "direct" } ],
+  "route": {
+    "final": "direct",
+    "default_domain_resolver": { "server": "dns-local", "strategy": "prefer_ipv4" }
+  }
+}

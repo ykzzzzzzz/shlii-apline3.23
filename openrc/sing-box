@@ -1,0 +1,64 @@
+#!/sbin/openrc-run
+
+name="sing-box"
+description="sing-box proxy server (Snell / Hysteria2 / VLESS-WS)"
+
+: "${singbox_bin:=/root/sing-box/sing-box}"
+: "${singbox_conf:=/root/sing-box/conf/config.json}"
+: "${singbox_log:=/root/sing-box/logs/sing-box.log}"
+: "${singbox_log_max:=1048576}"
+: "${singbox_log_keep:=524288}"
+
+supervisor="supervise-daemon"
+command="$singbox_bin"
+command_args="run -c $singbox_conf"
+output_log="$singbox_log"
+error_log="$singbox_log"
+respawn_delay=5
+respawn_max=0
+
+export GOMEMLIMIT="${GOMEMLIMIT:-48MiB}"
+export GODEBUG="${GODEBUG:-disablethp=1}"
+
+log_trim_pid="/run/sing-box-log-trim.pid"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_log_trim() {
+	[ -f "$log_trim_pid" ] && return 0
+	nohup sh -c '
+		log=$1; max=$2; keep=$3
+		while :; do
+			sleep 300
+			[ -f "$log" ] || continue
+			size=$(wc -c < "$log" 2>/dev/null) || continue
+			[ "$size" -gt "$max" ] || continue
+			tail -c "$keep" "$log" > "$log.trim" 2>/dev/null || continue
+			# 原地截断而非 mv：supervise-daemon 持有已打开的 fd，换 inode 会丢日志
+			cat "$log.trim" > "$log" 2>/dev/null || true
+			rm -f "$log.trim"
+		done
+	' sh "$singbox_log" "$singbox_log_max" "$singbox_log_keep" >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$log_trim_pid"
+}
+
+start_pre() {
+	checkpath -d -m 0700 -o root:root "$(dirname "$singbox_log")"
+	[ -x "$singbox_bin" ] || { eerror "缺少可执行文件 $singbox_bin"; return 1; }
+	[ -f "$singbox_conf" ] || { eerror "缺少配置文件 $singbox_conf"; return 1; }
+	"$singbox_bin" check -c "$singbox_conf" >/dev/null 2>&1 || {
+		eerror "配置校验失败：$singbox_conf"
+		return 1
+	}
+	start_log_trim
+}
+
+stop_post() {
+	if [ -f "$log_trim_pid" ]; then
+		kill "$(cat "$log_trim_pid")" 2>/dev/null
+		rm -f "$log_trim_pid"
+	fi
+}

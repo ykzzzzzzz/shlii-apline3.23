@@ -1,0 +1,65 @@
+#!/sbin/openrc-run
+
+name="cloudflared-tunnel"
+description="Cloudflare Tunnel connector (HTTP/2 to edge, origin http://127.0.0.1:10001)"
+
+: "${cloudflared_bin:=/usr/local/bin/cloudflared}"
+: "${cloudflared_token_file:=/etc/cloudflared/token}"
+: "${cloudflared_log:=/var/log/cloudflared-tunnel.log}"
+: "${cloudflared_log_max:=1048576}"
+: "${cloudflared_log_keep:=524288}"
+
+supervisor="supervise-daemon"
+command="$cloudflared_bin"
+command_args="tunnel --no-autoupdate --protocol http2 run --token-file $cloudflared_token_file"
+output_log="$cloudflared_log"
+error_log="$cloudflared_log"
+respawn_delay=5
+respawn_max=0
+
+export GOMEMLIMIT="${GOMEMLIMIT:-32MiB}"
+export GOGC="${GOGC:-50}"
+export NO_AUTOUPDATE="true"
+
+log_trim_pid="/run/cloudflared-tunnel-log-trim.pid"
+
+depend() {
+	need net
+	after sing-box
+}
+
+start_log_trim() {
+	[ -f "$log_trim_pid" ] && return 0
+	nohup sh -c '
+		log=$1; max=$2; keep=$3
+		while :; do
+			sleep 300
+			[ -f "$log" ] || continue
+			size=$(wc -c < "$log" 2>/dev/null) || continue
+			[ "$size" -gt "$max" ] || continue
+			tail -c "$keep" "$log" > "$log.trim" 2>/dev/null || continue
+			cat "$log.trim" > "$log" 2>/dev/null || true
+			rm -f "$log.trim"
+		done
+	' sh "$cloudflared_log" "$cloudflared_log_max" "$cloudflared_log_keep" >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$log_trim_pid"
+}
+
+start_pre() {
+	checkpath -d -m 0755 -o root:root "$(dirname "$cloudflared_log")"
+	[ -x "$cloudflared_bin" ] || { eerror "缺少可执行文件 $cloudflared_bin"; return 1; }
+	[ -f "$cloudflared_token_file" ] || { eerror "缺少 token 文件 $cloudflared_token_file"; return 1; }
+	mode=$(stat -c '%a' "$cloudflared_token_file" 2>/dev/null || printf '')
+	[ "$mode" = "600" ] || {
+		eerror "token 文件权限必须为 0600（当前 ${mode:-未知}）"
+		return 1
+	}
+	start_log_trim
+}
+
+stop_post() {
+	if [ -f "$log_trim_pid" ]; then
+		kill "$(cat "$log_trim_pid")" 2>/dev/null
+		rm -f "$log_trim_pid"
+	fi
+}

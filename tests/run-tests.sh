@@ -1,0 +1,486 @@
+#!/bin/sh
+# 本地静态与纯函数测试：不需要 root、不需要 Alpine、不访问网络。
+# 真实 Alpine / BusyBox / OpenRC / 真实 NAT VPS / iPhone 的验收见 tests/README.md。
+set -u
+
+TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH='' cd -- "$TESTS_DIR/.." && pwd)
+TMP="$TESTS_DIR/tmp"
+
+rm -rf "$TMP"
+mkdir -p "$TMP"
+
+PASS=0
+FAIL=0
+SKIP=0
+
+pass() {
+	PASS=$((PASS + 1))
+	printf '  通过  %s\n' "$1"
+}
+fail() {
+	FAIL=$((FAIL + 1))
+	printf '  失败  %s\n' "$1"
+}
+skip() {
+	SKIP=$((SKIP + 1))
+	printf '  跳过  %s\n' "$1"
+}
+
+check_eq() {
+	if [ "$1" = "$2" ]; then
+		pass "$3"
+	else
+		fail "$3（期望 [$1]，实际 [$2]）"
+	fi
+}
+
+check_true() {
+	_tlabel=$1
+	shift
+	if "$@" >/dev/null 2>&1; then pass "$_tlabel"; else fail "$_tlabel"; fi
+}
+
+check_false() {
+	_tlabel=$1
+	shift
+	if "$@" >/dev/null 2>&1; then fail "$_tlabel（不应成立）"; else pass "$_tlabel"; fi
+}
+
+case "$(uname -s 2>/dev/null)" in
+MINGW* | MSYS* | CYGWIN*) IS_WINDOWS=yes ;;
+*) IS_WINDOWS=no ;;
+esac
+
+b64_decode() {
+	if command -v openssl >/dev/null 2>&1; then
+		printf '%s' "$1" | openssl base64 -d -A 2>/dev/null
+	else
+		printf '%s' "$1" | base64 -d 2>/dev/null
+	fi
+}
+
+json_valid() {
+	if command -v node >/dev/null 2>&1; then
+		node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$1" >/dev/null 2>&1
+	elif command -v jq >/dev/null 2>&1; then
+		jq -e . "$1" >/dev/null 2>&1
+	else
+		return 2
+	fi
+}
+
+printf '\n[1] 语法检查（sh -n）\n'
+for f in "$REPO_DIR/deploy.sh" "$REPO_DIR"/lib/*.sh "$REPO_DIR"/openrc/* "$TESTS_DIR/run-tests.sh"; do
+	if sh -n "$f" 2>"$TMP/syntax.err"; then
+		pass "sh -n $(basename "$f")"
+	else
+		fail "sh -n $f：$(cat "$TMP/syntax.err")"
+	fi
+done
+
+export SHLII_BASE_DIR="$TMP/base"
+export SHLII_CF_DIR="$TMP/cf"
+export SHLII_CLOUDFLARED_BIN="$TMP/bin/cloudflared"
+export SHLII_CF_LOG="$TMP/cloudflared-tunnel.log"
+export NO_COLOR=1
+
+. "$REPO_DIR/versions.env"
+. "$REPO_DIR/lib/common.sh"
+. "$REPO_DIR/lib/state.sh"
+. "$REPO_DIR/lib/preflight.sh"
+. "$REPO_DIR/lib/install.sh"
+. "$REPO_DIR/lib/config.sh"
+. "$REPO_DIR/lib/tunnel.sh"
+. "$REPO_DIR/lib/service.sh"
+. "$REPO_DIR/lib/verify.sh"
+. "$REPO_DIR/lib/export.sh"
+
+printf '\n[2] 输入校验边界\n'
+check_true "端口 1 合法" valid_port 1
+check_true "端口 65535 合法" valid_port 65535
+check_true "端口 0080 合法（前导零）" valid_port 0080
+check_false "端口 0 非法" valid_port 0
+check_false "端口 65536 非法" valid_port 65536
+check_false "端口 655356 非法" valid_port 655356
+check_false "端口 80a 非法" valid_port 80a
+check_false "端口 -1 非法" valid_port -1
+check_false "端口空值非法" valid_port ''
+check_false "端口含空格非法" valid_port ' 80'
+normalize_port 0080
+check_eq 80 "$NORM_PORT" "前导零被规范化"
+
+check_true "UUID 合法" valid_uuid 00000000-0000-4000-8000-000000000000
+check_false "UUID 缺段非法" valid_uuid 00000000-0000-4000-8000
+check_false "UUID 含非十六进制非法" valid_uuid 0000000g-0000-4000-8000-000000000000
+
+check_true "域名合法" valid_fqdn edge.example.com
+check_false "单标签域名非法" valid_fqdn localhost
+check_false "以连字符开头非法" valid_fqdn -bad.example.com
+check_false "连续点非法" valid_fqdn a..example.com
+check_false "含下划线非法" valid_fqdn bad_host.example.com
+
+check_true "节点前缀合法" valid_name nat-01_x.y
+check_false "节点前缀含空格非法" valid_name 'bad name'
+check_false "节点前缀空值非法" valid_name ''
+check_false "节点前缀超长非法" valid_name 123456789012345678901234567890123
+
+check_true "IPv4 合法" valid_addr 203.0.113.10
+check_true "IPv6 合法" valid_addr 2001:db8::1
+check_true "域名作为地址合法" valid_addr edge.example.com
+check_false "越界 IPv4 非法" valid_addr 999.1.1.1
+check_false "地址空值非法" valid_addr ''
+
+check_eq 'nat-01' "$(url_encode nat-01)" "名称编码为恒等（非保留字符）"
+if ( url_encode 'bad name' ) >/dev/null 2>&1; then
+	fail "含空格的名称应被拒绝"
+else
+	pass "含空格的名称被拒绝"
+fi
+
+_b64=$(base64_one_line 'chacha20-ietf-poly1305:PSK@203.0.113.10:62004')
+case "$_b64" in
+*'
+'*) fail "base64 输出应为单行" ;;
+*) pass "base64 输出为单行" ;;
+esac
+
+printf '\n[3] 交互行为\n'
+printf 'y\n' > "$TMP/in_yes"
+ask_yesno "测试" n < "$TMP/in_yes" >/dev/null 2>&1
+check_eq yes "$REPLY_VALUE" "y 解析为 yes"
+
+printf '\n' > "$TMP/in_empty"
+ask_yesno "测试" n < "$TMP/in_empty" >/dev/null 2>&1
+check_eq no "$REPLY_VALUE" "空输入使用默认 no"
+
+printf 'maybe\ny\n' > "$TMP/in_retry"
+ask_yesno "测试" n < "$TMP/in_retry" >/dev/null 2>&1
+check_eq yes "$REPLY_VALUE" "非法输入后重问"
+
+if ( printf '' | ask "标签" "默认值" ) >/dev/null 2>&1; then
+	fail "EOF 应中止并返回非零"
+else
+	pass "EOF 中止并返回非零"
+fi
+
+printf '\n60004\n' > "$TMP/in_port1"
+ask_port "外部端口" '' 1 tcp '' 0 < "$TMP/in_port1" >/dev/null 2>&1
+check_eq 60004 "$REPLY_VALUE" "必填端口：空值被拒后接受 60004"
+
+printf 'abc\n60004\n' > "$TMP/in_port2"
+ask_port "外部端口" '' 1 tcp '' 0 < "$TMP/in_port2" >/dev/null 2>&1
+check_eq 60004 "$REPLY_VALUE" "非数字端口被拒后重问"
+
+printf '70000\n60004\n' > "$TMP/in_port3"
+ask_port "外部端口" '' 1 tcp '' 0 < "$TMP/in_port3" >/dev/null 2>&1
+check_eq 60004 "$REPLY_VALUE" "越界端口被拒后重问"
+
+printf '10001\n60004\n' > "$TMP/in_port4"
+ask_port "内部端口" '' 1 tcp "$VLESS_WS_PORT" 0 < "$TMP/in_port4" >/dev/null 2>&1
+check_eq 60004 "$REPLY_VALUE" "TCP 内部端口不得与 $VLESS_WS_PORT/tcp 冲突"
+
+printf '10001\n' > "$TMP/in_port5"
+ask_port "UDP 内部端口" '' 1 udp "$VLESS_WS_PORT" 0 < "$TMP/in_port5" >/dev/null 2>&1
+check_eq 10001 "$REPLY_VALUE" "UDP 端口不受 $VLESS_WS_PORT/tcp 限制"
+
+printf '0080\n' > "$TMP/in_port6"
+ask_port "外部端口" '' 1 tcp '' 0 < "$TMP/in_port6" >/dev/null 2>&1
+check_eq 80 "$REPLY_VALUE" "前导零端口被规范化为 80"
+
+printf '\n' > "$TMP/in_port7"
+ask_port "可选端口" '' 0 tcp '' 0 < "$TMP/in_port7" >/dev/null 2>&1
+check_eq '' "$REPLY_VALUE" "非必填端口允许留空"
+
+if ( obtain_token ) < /dev/null >/dev/null 2>&1; then
+	fail "无 TTY 且无 token 文件时应中止"
+else
+	pass "无 TTY 且无 token 文件时中止并给出可操作错误"
+fi
+
+printf '\n[4] 受管状态\n'
+state_defaults
+HY2_ENABLED=yes
+TCP_IN=60004
+TCP_OUT=62004
+UDP_IN=60002
+UDP_OUT=62002
+PUBLIC_ADDR=203.0.113.10
+NODE_PREFIX=demo
+CF_HOSTNAME=edge.example.com
+VLESS_UUID=00000000-0000-4000-8000-000000000000
+SNELL_PSK=FIXTURE_SNELL_PSK_DO_NOT_USE
+HY2_PASSWORD=FIXTURE_HY2_PASSWORD_DO_NOT_USE
+HY2_SNI=hy2.example.com
+CERT_MODE=selfsigned
+if state_save >/dev/null 2>&1; then pass "state_save 写入成功"; else fail "state_save 写入失败"; fi
+if [ "$IS_WINDOWS" = yes ]; then
+	skip "Windows 下跳过 managed.env 权限位断言"
+else
+	check_eq 600 "$(file_mode "$MANAGED_ENV")" "managed.env 权限 0600"
+fi
+
+state_defaults
+state_load
+check_eq yes "$HY2_ENABLED" "状态回读 HY2_ENABLED"
+check_eq 62004 "$TCP_OUT" "状态回读 TCP_OUT"
+check_eq 203.0.113.10 "$PUBLIC_ADDR" "状态回读 PUBLIC_ADDR"
+check_eq FIXTURE_SNELL_PSK_DO_NOT_USE "$SNELL_PSK" "状态回读 SNELL_PSK"
+check_eq 00000000-0000-4000-8000-000000000000 "$VLESS_UUID" "状态回读 VLESS_UUID"
+
+printf 'SNELL_PSK=bad value\nUNKNOWN_KEY=1\nTCP_OUT=62005\n' > "$MANAGED_ENV"
+state_defaults
+state_load 2>/dev/null
+check_eq '' "$SNELL_PSK" "含非法字符的值被忽略"
+check_eq 62005 "$TCP_OUT" "合法键仍被读取"
+
+printf '\n[5] 单机锁与日志\n'
+if lock_acquire >/dev/null 2>&1; then pass "首次获取锁"; else fail "首次获取锁失败"; fi
+if ( lock_acquire ) >/dev/null 2>&1; then fail "第二个实例应被拒绝"; else pass "第二个实例被拒绝"; fi
+lock_release
+rm -rf "$LOCK_DIR"
+mkdir -p "$LOCK_DIR"
+printf '999999\n' > "$LOCK_DIR/pid"
+if lock_acquire >/dev/null 2>&1; then pass "残留锁被清理"; else fail "残留锁未清理"; fi
+lock_release
+
+journal_write apply begin
+if journal_pending >/dev/null 2>&1; then pass "未完成的应用被记录"; else fail "未完成的应用未被记录"; fi
+journal_write apply done
+if journal_pending >/dev/null 2>&1; then fail "完成的应用不应再标记为未完成"; else pass "完成后标记清除"; fi
+
+printf '\n[6] 备份与回滚\n'
+ensure_dir "$CONF_DIR" 0700
+printf 'old-config\n' > "$CONF_FILE"
+backup_begin
+backup_capture "$CONF_FILE"
+backup_capture "$TMP/not-exist"
+backup_record_services
+printf 'new-config\n' > "$CONF_FILE"
+: > "$TMP/not-exist"
+if rollback_apply >/dev/null 2>&1; then pass "rollback_apply 执行成功"; else fail "rollback_apply 执行失败"; fi
+check_eq old-config "$(cat "$CONF_FILE")" "配置文件被恢复"
+if [ -e "$TMP/not-exist" ]; then fail "原本不存在的文件应被移除"; else pass "原本不存在的文件被移除"; fi
+
+printf 'old-binary\n' > "$TMP/binfile"
+backup_begin
+backup_move_aside "$TMP/binfile"
+if [ -e "$TMP/binfile" ]; then fail "移走的文件应暂时不存在"; else pass "旧二进制被移走"; fi
+rollback_apply >/dev/null 2>&1
+check_eq old-binary "$(cat "$TMP/binfile")" "旧二进制被恢复"
+
+printf '\n[7] 配置生成\n'
+state_defaults
+TCP_IN=60004
+TCP_OUT=62004
+UDP_IN=60002
+UDP_OUT=62002
+PUBLIC_ADDR=203.0.113.10
+NODE_PREFIX=demo
+CF_HOSTNAME=edge.example.com
+VLESS_UUID=00000000-0000-4000-8000-000000000000
+SNELL_PSK=FIXTURE_SNELL_PSK_DO_NOT_USE
+HY2_PASSWORD=FIXTURE_HY2_PASSWORD_DO_NOT_USE
+HY2_SNI=hy2.example.com
+HY2_ENABLED=no
+
+render_config "$TMP/config-no-udp.json" >/dev/null 2>&1
+_rc=0
+json_valid "$TMP/config-no-udp.json" || _rc=$?
+if [ "$_rc" = 2 ]; then
+	skip "缺少 node 与 jq，跳过 JSON 结构校验"
+elif [ "$_rc" = 0 ]; then
+	pass "未启用 UDP 时生成的配置是合法 JSON"
+else
+	fail "未启用 UDP 时生成的配置不是合法 JSON"
+fi
+check_true "包含 Snell 入站" grep -q '"type": "snell"' "$TMP/config-no-udp.json"
+check_true "Snell 服务端版本为 5" grep -q '"version": 5' "$TMP/config-no-udp.json"
+check_false "未启用时不生成 Hysteria2 入站" grep -q '"type": "hysteria2"' "$TMP/config-no-udp.json"
+check_true "VLESS 仅监听回环" grep -q '"listen": "127.0.0.1"' "$TMP/config-no-udp.json"
+check_true "VLESS 使用 WS 路径 /cf" grep -q '"type": "ws", "path": "/cf"' "$TMP/config-no-udp.json"
+check_true "出站只有 direct" grep -q '"outbounds": \[ { "type": "direct", "tag": "direct" } \]' "$TMP/config-no-udp.json"
+check_true "DNS 策略为 prefer_ipv4" grep -q '"strategy": "prefer_ipv4"' "$TMP/config-no-udp.json"
+
+HY2_ENABLED=yes
+render_config "$TMP/config-udp.json" >/dev/null 2>&1
+_rc=0
+json_valid "$TMP/config-udp.json" || _rc=$?
+if [ "$_rc" = 2 ]; then
+	skip "缺少 node 与 jq，跳过 JSON 结构校验"
+elif [ "$_rc" = 0 ]; then
+	pass "启用 UDP 时生成的配置是合法 JSON"
+else
+	fail "启用 UDP 时生成的配置不是合法 JSON"
+fi
+check_true "启用时包含 Hysteria2 入站" grep -q '"type": "hysteria2"' "$TMP/config-udp.json"
+check_true "Hysteria2 启用 TLS" grep -q '"enabled": true' "$TMP/config-udp.json"
+check_true "Hysteria2 使用证书路径" grep -q "\"certificate_path\": \"$CERT_FILE\"" "$TMP/config-udp.json"
+check_true "Hysteria2 忽略客户端带宽" grep -q '"ignore_client_bandwidth": true' "$TMP/config-udp.json"
+
+printf '\n[8] 客户端导出\n'
+CERT_FINGERPRINT='AA:BB:CC:DD'
+CERT_PIN_B64='ZmFrZXBpbmJhc2U2NA=='
+CERT_PIN_HEX='aabbccdd'
+HY2_ENABLED=no
+export_clients >/dev/null 2>&1
+if [ "$IS_WINDOWS" = yes ]; then
+	skip "Windows 下跳过导出文件权限位断言"
+else
+	check_eq 600 "$(file_mode "$EXPORT_DIR/clash.yaml")" "clash.yaml 权限 0600"
+	check_eq 700 "$(file_mode "$EXPORT_DIR")" "导出目录权限 0700"
+fi
+check_true "clash 含 Snell 节点" grep -q '^    type: snell$' "$EXPORT_DIR/clash.yaml"
+check_true "clash Snell 客户端版本为 4" grep -q '^    version: 4$' "$EXPORT_DIR/clash.yaml"
+check_true "clash Snell 使用外部 TCP 端口" grep -q '^    port: 62004$' "$EXPORT_DIR/clash.yaml"
+check_true "clash 含 VLESS 节点" grep -q '^    type: vless$' "$EXPORT_DIR/clash.yaml"
+check_true "clash VLESS 端口为 443" grep -q '^    port: 443$' "$EXPORT_DIR/clash.yaml"
+check_true "clash VLESS 使用 WS 路径" grep -q '^      path: /cf$' "$EXPORT_DIR/clash.yaml"
+check_false "未启用时不导出 Hysteria2" grep -q 'hysteria2' "$EXPORT_DIR/clash.yaml"
+
+_n=$(grep -c '^    type: snell$' "$EXPORT_DIR/clash.yaml")
+_n2=$(grep -c '^    type: hysteria2$' "$EXPORT_DIR/clash.yaml")
+_n3=$(grep -c '^    type: vless$' "$EXPORT_DIR/clash.yaml")
+check_eq 2 "$((_n + _n2 + _n3))" "未启用 UDP 时导出 2 个节点"
+
+_snell_link=$(grep '^snell://' "$EXPORT_DIR/shadowrocket.txt" | head -n 1)
+if printf '%s' "$_snell_link" | grep -q 'version=4'; then
+	pass "Shadowrocket Snell 链接标注 version=4"
+else
+	fail "Shadowrocket Snell 链接未标注 version=4"
+fi
+_payload=${_snell_link#snell://}
+_payload=${_payload%%\?*}
+check_eq "chacha20-ietf-poly1305:FIXTURE_SNELL_PSK_DO_NOT_USE@203.0.113.10:62004" \
+	"$(b64_decode "$_payload")" "Snell 分享链接载荷使用外部端口与 PSK"
+check_true "Shadowrocket VLESS 链接走 443 与 /cf" grep -q 'vless://.*:443?.*path=%2Fcf' "$EXPORT_DIR/shadowrocket.txt"
+
+HY2_ENABLED=yes
+export_clients >/dev/null 2>&1
+_n=$(grep -c '^    type: snell$' "$EXPORT_DIR/clash.yaml")
+_n2=$(grep -c '^    type: hysteria2$' "$EXPORT_DIR/clash.yaml")
+_n3=$(grep -c '^    type: vless$' "$EXPORT_DIR/clash.yaml")
+check_eq 3 "$((_n + _n2 + _n3))" "启用 UDP 时导出 3 个节点"
+check_true "Hysteria2 不使用跳过校验" grep -q '^    skip-cert-verify: false$' "$EXPORT_DIR/clash.yaml"
+check_true "Hysteria2 固定证书指纹" grep -q '^    fingerprint: "AA:BB:CC:DD"$' "$EXPORT_DIR/clash.yaml"
+check_true "Shadowrocket Hysteria2 链接含 pinSHA256" grep -q 'hysteria2://.*pinSHA256=' "$EXPORT_DIR/shadowrocket.txt"
+check_true "pinSHA256 值已做百分号编码" grep -q 'pinSHA256=[^#]*%3D' "$EXPORT_DIR/shadowrocket.txt"
+check_false "pinSHA256 值不含未编码的等号" grep -q 'pinSHA256=[^#]*=' "$EXPORT_DIR/shadowrocket.txt"
+check_true "手填字段含 base64 指纹" grep -q 'ZmFrZXBpbmJhc2U2NA==' "$EXPORT_DIR/manual-fields.txt"
+check_true "手填字段含十六进制指纹" grep -q 'aabbccdd' "$EXPORT_DIR/manual-fields.txt"
+check_true "手填字段写明 Cloudflare Service URL" grep -q 'http://127.0.0.1:10001' "$EXPORT_DIR/manual-fields.txt"
+
+if grep -rq 'FIXTURE_TUNNEL_TOKEN_DO_NOT_USE' "$EXPORT_DIR" 2>/dev/null; then
+	fail "导出文件中不应出现 token"
+else
+	pass "导出文件中没有 token"
+fi
+
+printf '\n[9] 凭据沿用与显式轮换\n'
+state_defaults
+SNELL_PSK=KEEP_PSK
+HY2_ENABLED=yes
+HY2_PASSWORD=KEEP_PW
+ROTATE=no
+resolve_credentials >/dev/null 2>&1
+check_eq KEEP_PSK "$SNELL_PSK" "默认沿用既有 Snell PSK"
+check_eq KEEP_PW "$HY2_PASSWORD" "默认沿用既有 Hysteria2 密码"
+
+if command -v openssl >/dev/null 2>&1; then
+	ROTATE=yes
+	resolve_credentials >/dev/null 2>&1
+	if [ "$SNELL_PSK" != KEEP_PSK ] && [ "${#SNELL_PSK}" -eq 64 ]; then
+		pass "--rotate 更换 Snell PSK（64 位十六进制）"
+	else
+		fail "--rotate 未正确更换 Snell PSK"
+	fi
+	if [ "$HY2_PASSWORD" != KEEP_PW ] && [ "${#HY2_PASSWORD}" -eq 32 ]; then
+		pass "--rotate 更换 Hysteria2 密码（32 位十六进制）"
+	else
+		fail "--rotate 未正确更换 Hysteria2 密码"
+	fi
+	ROTATE=no
+else
+	skip "缺少 openssl，跳过凭据轮换测试"
+fi
+
+printf '\n[10] token 落盘\n'
+TOKEN_NEW='FIXTURE_TOKEN_ABC123'
+if write_token_file >/dev/null 2>&1; then pass "token 写入成功"; else fail "token 写入失败"; fi
+_size=$(wc -c < "$CF_TOKEN_FILE" | tr -d ' ')
+check_eq "${#TOKEN_NEW}" "$_size" "token 文件不含尾部换行"
+if [ "$IS_WINDOWS" = yes ]; then
+	skip "Windows 下跳过权限位断言"
+else
+	check_eq 600 "$(file_mode "$CF_TOKEN_FILE")" "token 文件权限 0600"
+	check_eq 700 "$(file_mode "$CF_DIR")" "token 目录权限 0700"
+fi
+if [ "$IS_WINDOWS" = yes ]; then
+	skip "Windows 下跳过 token 权限识别断言"
+else
+	check_true "合规 token 文件可被识别" token_file_ok
+	chmod 644 "$CF_TOKEN_FILE"
+	check_false "权限不合规的 token 文件不被复用" token_file_ok
+fi
+TOKEN_NEW=''
+
+printf '\n[11] 既有配置审阅\n'
+if command -v jq >/dev/null 2>&1; then
+	if classify_config "$TESTS_DIR/fixtures/seller-sb6-config.json" >/dev/null 2>&1; then
+		pass "卖家五入站配置可被识别"
+	else
+		fail "卖家五入站配置未被识别：$MIGRATION_UNKNOWN"
+	fi
+	check_eq seller "$MIGRATION_KIND" "识别为卖家配置"
+	check_true "计划停用 REALITY 入站" printf '%s' "$MIGRATION_DISABLED" | grep -q 'vless+reality'
+	check_true "计划停用 TUIC 入站" printf '%s' "$MIGRATION_DISABLED" | grep -q 'tuic'
+	check_true "计划停用 Snell v6 入站" printf '%s' "$MIGRATION_DISABLED" | grep -q 'snell v6'
+	check_eq FIXTURE_SNELL_V5_PSK_DO_NOT_USE "$DISCOVERED_SNELL_PSK" "沿用 Snell v5 的 PSK"
+	check_eq FIXTURE_HY2_PASSWORD_DO_NOT_USE "$DISCOVERED_HY2_PASSWORD" "沿用 Hysteria2 密码"
+	check_eq hy2.example.com "$DISCOVERED_HY2_SNI" "沿用 Hysteria2 SNI"
+
+	classify_config "$TESTS_DIR/fixtures/legacy-with-vless-ws.json" >/dev/null 2>&1
+	check_eq 33333333-3333-4333-8333-333333333333 "$DISCOVERED_UUID" "UUID 取自 VLESS WS 入站"
+	check_true "REALITY 入站被列入停用" printf '%s' "$MIGRATION_DISABLED" | grep -q 'vless+reality'
+
+	if classify_config "$TESTS_DIR/fixtures/unknown-inbound.json" >/dev/null 2>&1; then
+		fail "未知入站应导致中止"
+	else
+		pass "未知入站导致中止"
+	fi
+	if [ -n "$MIGRATION_UNKNOWN" ]; then pass "未知入站给出原因"; else fail "未知入站未给出原因"; fi
+
+	if classify_config "$TESTS_DIR/fixtures/custom-outbound-and-rules.json" >/dev/null 2>&1; then
+		fail "自定义出站或路由规则应导致中止"
+	else
+		pass "自定义出站或路由规则导致中止"
+	fi
+else
+	skip "缺少 jq，跳过既有配置审阅测试（Alpine 上可用 apk add jq 后重跑）"
+fi
+
+printf '\n[12] 仓库自检\n'
+if grep -rn 'set -x' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" >/dev/null 2>&1; then
+	fail "脚本不应开启 set -x（会泄露凭据）"
+else
+	pass "脚本未开启 set -x"
+fi
+if grep -rn 'skip-cert-verify: true' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" >/dev/null 2>&1; then
+	fail "不应出现仅跳过校验的导出"
+else
+	pass "没有仅跳过校验的导出"
+fi
+if grep -rq 'FIXTURE_TUNNEL_TOKEN_DO_NOT_USE' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" 2>/dev/null; then
+	fail "脚本中不应硬编码 token"
+else
+	pass "脚本中没有硬编码 token"
+fi
+
+_out=$(sh "$REPO_DIR/deploy.sh" --version 2>/dev/null)
+check_eq "$SHLII_VERSION" "$_out" "--version 输出脚本版本"
+if sh "$REPO_DIR/deploy.sh" --help >/dev/null 2>&1; then pass "--help 正常退出"; else fail "--help 退出异常"; fi
+if sh "$REPO_DIR/deploy.sh" --bogus >/dev/null 2>&1; then fail "未知参数应被拒绝"; else pass "未知参数被拒绝"; fi
+
+printf '\n结果：通过 %s，失败 %s，跳过 %s\n' "$PASS" "$FAIL" "$SKIP"
+[ "$FAIL" -eq 0 ] || exit 1
+exit 0

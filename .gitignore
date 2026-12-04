@@ -1,0 +1,22 @@
+# 运行产物、备份、日志与秘密文件（均在 VPS 上生成，不应进入仓库）
+*.log
+*.pem
+*.key
+token
+managed.env
+config.json
+config.json.candidate
+apply.journal
+backups/
+client-export/
+work/
+.lock/
+
+# 本地测试输出
+tests/tmp/
+tests/out/
+
+# 编辑器与系统
+.DS_Store
+*.swp
+*~

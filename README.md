@@ -1,0 +1,172 @@
+# shlii-apline3.23
+
+在 **Alpine 3.23.x x86_64 NAT VPS**（musl、BusyBox `ash`、OpenRC、cgroup 内存硬上限约 122 MiB）上，一条命令完成：
+
+- 安装并配置 **sing-box**：Snell（TCP，必选）、Hysteria2（UDP，可选）、VLESS over WebSocket（仅回环 `127.0.0.1:10001`，路径 `/cf`）
+- 安装并配置 **cloudflared**：以 HTTP/2 连接 Cloudflare 边缘，把公共 hostname 转发到回环源站
+- 注册 OpenRC 开机自启（`sing-box`、`cloudflared-tunnel`）
+- 生成本机客户端导出：Mihomo `clash.yaml`、Shadowrocket 分享链接、手填字段
+
+脚本是交互式的、幂等的、可回滚的；不会修改厂商面板端口映射，也不会修改 Cloudflare 路由或 DNS。
+
+## 快速开始（唯一入口）
+
+在 VPS 上以 root 执行：
+
+```sh
+apk add --no-cache git
+git clone https://github.com/ykzzzzzzz/shlii-apline3.23.git
+cd shlii-apline3.23
+sh ./deploy.sh
+```
+
+- 全程需要**交互终端**（Tunnel token 要隐藏输入）。
+- `sh ./deploy.sh --help` 查看选项；`--rotate` 显式更换凭据。
+- 部署完成后仓库目录可以删除（服务定义已复制到 `/etc/init.d`）；但**重跑脚本需要它**。
+- 依赖（`curl`/`openssl`/`jq` 等）会在你确认之后按需 `apk add --no-cache`，不做系统升级。
+  如果本机**已有** sing-box 配置，审阅它需要 `jq`：缺失时脚本会中止并提示先 `apk add --no-cache jq`，不做任何改动。
+
+## 前置条件
+
+| 条件 | 说明 |
+| --- | --- |
+| 系统 | Alpine 3.23.x，`uname -m` 为 `x86_64`，OpenRC 可用 |
+| 权限 | root |
+| 终端 | 交互式 TTY（用于隐藏输入 token） |
+| 厂商面板 | 能把外部端口映射到本机内部端口；TCP 与 UDP 可使用相同或不同端口号 |
+| Cloudflare | 已创建 Tunnel 并拿到 token；已准备好一个公共 hostname |
+
+## 交互流程
+
+顺序固定，第一个问题就是 UDP 开关：
+
+1. 是否启用 UDP Hysteria2？（首次安装默认 **否**）
+2. Snell TCP 内部端口（默认 `60004`；不得与 `10001/tcp` 冲突）
+3. Snell TCP 外部端口（必填，厂商面板映射）
+4. 仅当启用 Hysteria2：UDP 内部端口（默认 `60002`）、UDP 外部端口（必填）
+5. 公网入口地址（以厂商面板为准；脚本探测到的出口地址只作参考，不能替代入口地址）
+6. 节点名前缀
+7. Cloudflare 公共 hostname
+8. VLESS UUID（回车沿用已有 / 输入已有 UUID / 输入 `new` 生成新的）
+9. 仅当启用 Hysteria2：TLS SNI 与证书来源（自签并导出指纹，或使用你提供的证书与私钥）
+
+随后打印脱敏摘要并要求确认；确认后才会备份、安装、校验、应用、自检、登记自启、生成导出。
+
+## 部署结果
+
+| 路径 | 内容 |
+| --- | --- |
+| `/root/sing-box/sing-box` | sing-box 可执行文件 |
+| `/root/sing-box/conf/config.json` | 生效配置（0600） |
+| `/root/sing-box/conf/managed.env` | 受管状态（端口、地址、凭据，0600） |
+| `/root/sing-box/conf/tls-cert.pem`、`tls-key.pem` | Hysteria2 证书与私钥（0600） |
+| `/root/sing-box/client-export/` | `clash.yaml`、`shadowrocket.txt`、`manual-fields.txt`（目录 0700，文件 0600） |
+| `/root/sing-box/backups/<时间戳>/` | 本次改动的备份与清单 |
+| `/root/sing-box/apply.journal` | 应用阶段日志（0600） |
+| `/usr/local/bin/cloudflared` | cloudflared 可执行文件 |
+| `/etc/cloudflared/token` | Tunnel token（目录 0700，文件 0600） |
+| `/etc/init.d/sing-box`、`/etc/init.d/cloudflared-tunnel` | OpenRC 服务定义 |
+
+监听：
+
+- `TCP_IN/tcp`（Snell，服务端 `version: 5`，客户端 `version: 4`）
+- `UDP_IN/udp`（Hysteria2，仅启用时）
+- `127.0.0.1:10001/tcp`（VLESS WS，路径 `/cf`，仅供 cloudflared 回环访问）
+
+## 你必须手动完成的两件事
+
+1. **厂商面板端口映射**：把外部 TCP 端口映射到本机 `TCP_IN/tcp`；启用 Hysteria2 时再把外部 UDP 端口映射到 `UDP_IN/udp`。脚本不检测也不修改面板。
+2. **Cloudflare Zero Trust**：把公共 hostname 的 **Service URL 设为 `http://127.0.0.1:10001`**（不是 443，不是 44444）。
+   - 客户端使用 `<hostname>:443`、TLS、SNI 与 WS Host 均为该 hostname、路径 `/cf`。
+   - 如果该 hostname 以前指向 `44444`，或带有路径匹配规则，需要在后台自行修正。
+   - cloudflared 到边缘走 HTTP/2；回环源站保持 HTTP + WebSocket；客户端到边缘是 TLS。
+
+脚本不会假设 token 有权修改路由或 DNS。
+
+## 客户端
+
+导出目录里有两个客户端可直接使用的文件（启用 Hysteria2 时为 3 个节点，否则 2 个）：
+
+- `clash.yaml`：最小 Mihomo 配置，含 `PROXY` 选择组与 `MATCH,PROXY`
+  - Snell：`type: snell`、`version: 4`、`udp: true`、`reuse: true`、端口为**外部** TCP 端口
+  - Hysteria2：`skip-cert-verify: false` + `fingerprint`（证书 SHA256 指纹），不要改成跳过校验
+  - VLESS：`port: 443`、`tls: true`、`network: ws`、`ws-opts.path: /cf`、`headers.Host`
+- `shadowrocket.txt`：Snell（`version=4`）、Hysteria2（`pinSHA256`）、VLESS WS 分享链接
+- `manual-fields.txt`：等价的手填字段，含两种形式的证书指纹
+
+分享链接与原始凭据同样敏感，不要贴到公开位置。
+
+## 幂等、备份与回滚
+
+- 单机锁：同一台机器同时只允许一个实例；残留锁会按 PID 判定清理。
+- 重跑时端口、选项、凭据从 `managed.env` 或既有配置恢复；同参数不会新增入站、不会重复注册服务、不会无谓重启。
+- 只有显式选择才更换凭据：`--rotate`，或在 UUID 提问时输入 `new`。
+- 只改外部端口时，仅更新导出与受管参数。
+- 显式关闭 Hysteria2 会撤掉其监听与导出节点。
+- 迁移卖家旧部署（`sb6.sh`）时：按入站类型 / tag / 实际端口识别，列出将被停用的入站（REALITY、TUIC、Snell v6），其余服务与文件保持不动；遇到无法识别的入站、非 `direct` 出站或自定义路由规则时**立即停止且不做任何改动**。
+- 备份带时间戳、放在私有目录；二进制采用「移走旧文件」而非复制，回滚时原样恢复。
+- 应用阶段记录到 `apply.journal`；候选配置先 `sing-box check -c <候选>` 通过再原子替换。
+- 候选失败、服务起不来、本地监听不符或 token 被明确拒绝时回滚受管改动；首次安装失败会撤销本次服务与自启登记。
+
+## 秘密处理
+
+- 不在进程参数、环境变量、日志或导出文件中出现 token 与凭据；诊断输出统一脱敏。
+- 处理凭据期间不开启 shell tracing。
+- token 经 stdin 写入，目录 0700、文件 0600、不含尾部换行；只由 root 读取。
+- 终端只显示文件位置、端口与验证状态。
+
+## 版本固定
+
+见 `versions.env`：
+
+| 组件 | 版本 | 资产 | SHA256 |
+| --- | --- | --- | --- |
+| sing-box | 1.14.7 | `sing-box-1.14.7-linux-amd64-musl.tar.gz` | `eeefe94753321ecf679d5f12e5e7c287889304be50a7185b975a55a6e900fc39` |
+| cloudflared | 2026.12.0 | `cloudflared-linux-amd64` | `55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef` |
+
+摘要取自 GitHub Releases API 的 asset digest 字段（cloudflared 另与发行说明中的 SHA256 列表一致），**不是在本地下载后计算的**；脚本安装时会重新计算并比对，不一致即中止。cloudflared 另会检查是否支持 `--token-file`（需要 2025.4.0 及以上）。
+
+Snell 服务端使用 `version: 5`、客户端使用 `version: 4`，依据是 sing-box 官方说明：v5 的线协议与 v4 一致，因此不提供独立的 v4 服务端或 v5 客户端。
+
+## 已知限制与待实测
+
+本仓库的自动化测试只覆盖静态与纯函数逻辑（`sh tests/run-tests.sh`）。以下内容**尚未在真实环境验证**，完整清单与验收方式见 [`tests/README.md`](tests/README.md)：
+
+- 真实 Alpine 3.23 / BusyBox ash / OpenRC 上的安装、启动、自启与重启复检
+- 真实 NAT VPS 的端口映射、Cloudflare Connector 注册、外部客户端端到端转发
+- cgroup 128000000 字节上限下的内存表现（脚本只在 OpenRC 服务里设置了 `GOMEMLIMIT` / `GOGC` / `GODEBUG` 起始值，实测峰值待补）
+- Shadowrocket 真实 iOS 版本对 Snell 链接与 Hysteria2 `pinSHA256`（base64 还是十六进制）的解析
+- Mihomo 目标版本对 `clash.yaml` 的实际加载
+
+另外：
+
+- 交互提问本身没有超时；下载与 Connector 观察有明确时间上限。
+- 脚本不做外部连通性测试，只做本机自检（配置、服务、监听、回环 WebSocket 升级、Connector 注册状态）。
+
+## 目录结构
+
+```
+deploy.sh                 唯一入口
+lib/common.sh             路径常量、日志、校验、交互、原子写入、锁
+lib/state.sh              受管状态、应用日志、备份与回滚
+lib/preflight.sh          只读预检与既有配置审阅
+lib/install.sh            依赖与发行资产（候选校验后才切换）
+lib/config.sh             凭据、证书、最小配置生成与候选校验
+lib/tunnel.sh             token 获取、落盘与 Connector 状态判定
+lib/service.sh            OpenRC 服务安装、启动与自启登记
+lib/verify.sh             服务器自检
+lib/export.sh             客户端导出
+openrc/sing-box           sing-box 服务定义
+openrc/cloudflared-tunnel cloudflared 服务定义
+versions.env              固定版本、资产与摘要
+tests/run-tests.sh        本地测试
+tests/fixtures/           虚构凭据夹具
+tests/README.md           测试说明与待实测清单
+.gitattributes            统一 LF 行尾，保证脚本在 Linux 上可直接执行
+```
+
+## 参考与许可
+
+- 设计参考：[`ska196/sing-box`](https://github.com/ska196/sing-box)（提交 `ce35af653043a99512d03ca77bf591b38db398c8`）。该仓库**未声明许可证**，本仓库没有复制其代码，只参考了已验证可用的配置形态与 OpenRC 写法。
+- Shadowrocket 的 `snell://` 链接格式参考 OpenSnell（GPL-3.0）的公开格式描述，本仓库为独立实现，未复制其代码。
+- 本仓库目前**没有附带 LICENSE 文件**；如需开源发布，请先决定许可证。

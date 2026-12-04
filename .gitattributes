@@ -1,0 +1,2 @@
+# 本仓库面向 Linux 部署：统一使用 LF，避免在 Windows 检出后脚本带 CRLF 而无法在 Alpine 上执行
+* text=auto eol=lf
