@@ -21,7 +21,7 @@ sh tests/run-tests.sh
 | 5 | 单机锁（重复运行被拒、残留锁被清理）、应用日志的未完成标记 |
 | 6 | 备份清单与回滚：文件恢复、原本不存在的文件被移除、被移走的旧二进制恢复、候选文件与工作目录被清除、事务保护的开启与关闭时机 |
 | 7 | 生成的 sing-box 配置：JSON 合法性、Snell v5、VLESS 仅回环 + WS `/cf`、仅 direct 出站、启用/禁用 Hysteria2 |
-| 8 | 导出：`clash.yaml` 节点数为 2 或 3、Snell 客户端 `version: 4`、使用外部端口、Shadowrocket 链接可解码、Hysteria2 固定指纹且不跳过校验、导出中不含 token |
+| 8 | 导出（仅原始域名模式）：`clash.yaml` 节点数为 2 或 3、Snell 客户端 `version: 4`、使用外部端口、Shadowrocket 链接可解码、Hysteria2 固定指纹且不跳过校验、导出中不含 token |
 | 9 | 默认沿用凭据，`--rotate` 才更换 |
 | 10 | token 经 stdin 落盘、不含尾部换行、权限位与复用判定 |
 | 11 | 既有配置审阅：卖家五入站识别与停用清单、UUID 只取自 VLESS WS 入站、未知入站与自定义出站/路由规则导致中止；多同类入站、多用户、白名单外自定义字段一律中止 |
@@ -30,15 +30,16 @@ sh tests/run-tests.sh
 | 14 | 回环 WebSocket 自检：HTTP 状态码与 curl 退出码分离；**curl 返回 101 且退出码 28 判定成功**；非 101、无输出、非 `/cf` 路径返回 101 均判失败；Cloudflare 未启用时跳过 |
 | 15 | 监听归属与就绪重试：监听必须归属本脚本的 sing-box PID（`pid=` 记号精确匹配，4242 不会命中 42421）；进程稍晚出现时在有限次数内重试成功 |
 | 16 | Cloudflare 开关：关闭时不生成 VLESS WS 入站、不导出对应节点、节点数 1 或 2、`managed.env` 记录 `CF_ENABLED` |
-| 17 | Alpine 版本闸门：3.21.x 与 3.23.x 放行，3.20 / 3.22 与缺失 `alpine-release` 时中止 |
-| 18 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
+| 17 | Cloudflare 优选 IP 导出：默认列表 10 个 IP、节点名取最后一段、重名追加序号、注释/空行/重复/非法条目处理、三种导出文件同步、PROXY 组包含全部节点、保持证书校验、手动输入去重、`--export-only` 拒绝 `--rotate` 且拒绝非 root |
+| 18 | Alpine 版本闸门：3.21.x 与 3.23.x 放行，3.20 / 3.22 与缺失 `alpine-release` 时中止 |
+| 19 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
 
 ### 本次本地结果
 
 环境：Windows 11 + Git Bash（`sh` 为 GNU bash 5.2 POSIX 模式），未使用 WSL、未使用 Docker。
 
 ```
-结果：通过 169，失败 0，跳过 5
+结果：通过 205，失败 0，跳过 5
 ```
 
 跳过的 5 项及原因：
@@ -96,6 +97,7 @@ sh tests/run-tests.sh
 | 项目 | 验收方式 | 状态 |
 | --- | --- | --- |
 | Alpine 3.21 全流程 | 预检放行 3.21.x；候选 sing-box / cloudflared 能在 3.21 的 musl 上执行并通过版本检查；服务、监听、自检、导出均正常 | 待实测（版本闸门已放行，真实机器未验证） |
+| Cloudflare 优选 IP 导出 | 默认列表生成的节点在 Mihomo / Shadowrocket 上可加载并连通；`--export-only` 在真实 VPS 上不改动服务、配置与凭据 | 待实测（本地仅覆盖列表解析、命名与三种导出文件） |
 | 全新安装：TCP + Cloudflare | 监听集合恰为 `TCP_IN/tcp` 与 `127.0.0.1:10001/tcp`；导出 2 个节点 | 待实测 |
 | 全新安装：TCP + UDP + Cloudflare | 监听集合恰为三项；导出 3 个节点 | 待实测 |
 | 全新安装：不启用 Cloudflare | 只监听 `TCP_IN/tcp`（启用 UDP 时再加 `UDP_IN/udp`）；不安装 `cloudflared-tunnel`；导出 1 或 2 个节点 | 待实测（新增选项，本地仅覆盖纯函数） |

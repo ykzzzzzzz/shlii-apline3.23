@@ -25,15 +25,20 @@ usage() {
 用法：sh ./deploy.sh [选项]
 
 选项：
-  --rotate    显式更换 Snell PSK、Hysteria2 密码与自签证书（默认沿用既有凭据）
-  --version   显示脚本版本
-  -h, --help  显示本帮助
+  --rotate       显式更换 Snell PSK、Hysteria2 密码与自签证书（默认沿用既有凭据）
+  --export-only  只重新生成客户端导出：不重装、不重启服务、不更换凭据
+  --version      显示脚本版本
+  -h, --help     显示本帮助
 
 流程：只读预检 → 既有部署审阅 → 交互提问 → 摘要确认 → 备份 → 准备并校验候选
       → 应用 → 服务器自检 → 登记开机自启 → 生成本机客户端导出
 
 交互提问会依次确认：是否启用 UDP Hysteria2、是否启用 Cloudflare Tunnel（不启用则跳过
-cloudflared、hostname、UUID、VLESS WS 入站与对应导出节点）、端口、公网入口地址与节点名前缀。
+cloudflared、hostname、UUID、VLESS WS 入站与对应导出节点）、端口、公网入口地址、节点名前缀，
+以及 Cloudflare 节点导出模式（默认优选 IP / 手动输入 IP / 仅原始域名）。
+
+--export-only 只读取 $MANAGED_ENV 里的既有参数与凭据并重写 $EXPORT_DIR，不会触碰
+sing-box 配置、二进制、服务、Cloudflare Tunnel 与厂商映射；不能与 --rotate 同用。
 
 备份完成后即进入事务保护：此后对证书、候选二进制、Tunnel token、配置、服务定义与
 自启状态的每一处修改都在回滚范围内，直到整次部署成功结束才关闭保护。
@@ -164,6 +169,8 @@ collect_answers() {
 			fi
 			warn "UUID 格式无效，应为 8-4-4-4-12 的十六进制"
 		done
+
+		ask_cf_export_mode
 	fi
 
 	CERT_CHOICE=''
@@ -224,6 +231,8 @@ show_summary() {
 	if [ "$CF_ENABLED" = yes ]; then
 		printf '127.0.0.1:%s%s，经 Cloudflare hostname %s\n' \
 			"$VLESS_WS_PORT" "$VLESS_WS_PATH" "$CF_HOSTNAME"
+		printf '  Cloudflare 导出模式：%s（%s 个节点）\n' \
+			"$(cf_export_mode_label)" "$(cf_node_count)"
 	else
 		printf '未启用（未选择 Cloudflare）\n'
 	fi
@@ -356,6 +365,38 @@ finish() {
 	fi
 }
 
+# 只重新生成客户端导出：读取既有受管状态，不安装、不启停服务、不改凭据
+export_only_main() {
+	phase "仅重新生成客户端导出"
+	if [ "$(id -u)" -ne 0 ]; then
+		die "需要 root 权限：请以 root 运行 sh ./deploy.sh --export-only"
+	fi
+	lock_acquire
+	state_load
+	[ -f "$MANAGED_ENV" ] || die "未找到 $MANAGED_ENV：--export-only 只能用于已完成部署的机器"
+	[ -n "$SNELL_PSK" ] || die "$MANAGED_ENV 缺少 Snell PSK，请完整重跑一次部署"
+	[ -n "$TCP_OUT" ] || die "$MANAGED_ENV 缺少 Snell 外部端口，请完整重跑一次部署"
+	[ -n "$PUBLIC_ADDR" ] || die "$MANAGED_ENV 缺少公网入口地址，请完整重跑一次部署"
+	valid_name "$NODE_PREFIX" || die "$MANAGED_ENV 缺少可用的节点名前缀，请完整重跑一次部署"
+	if [ "$CF_ENABLED" = yes ]; then
+		[ -n "$CF_HOSTNAME" ] || die "$MANAGED_ENV 缺少 Cloudflare hostname，请完整重跑一次部署"
+		[ -n "$VLESS_UUID" ] || die "$MANAGED_ENV 缺少 VLESS UUID，请完整重跑一次部署"
+	fi
+	if [ "$HY2_ENABLED" = yes ]; then
+		[ -n "$HY2_PASSWORD" ] || die "$MANAGED_ENV 缺少 Hysteria2 密码，请完整重跑一次部署"
+		[ -n "$HY2_SNI" ] || die "$MANAGED_ENV 缺少 Hysteria2 SNI，请完整重跑一次部署"
+		[ -f "$CERT_FILE" ] || die "缺少证书 $CERT_FILE，无法导出 Hysteria2 指纹"
+		cert_pins
+	fi
+	ok "沿用 $MANAGED_ENV 中的端口、地址与凭据；不重装、不重启服务、不更换凭据"
+
+	ask_cf_export_mode
+	export_clients
+
+	phase "完成"
+	print_export_summary
+}
+
 main() {
 	preflight_run
 	lock_acquire
@@ -388,6 +429,7 @@ trap 'exit 143' TERM
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--rotate) ROTATE=yes ;;
+	--export-only) EXPORT_ONLY=yes ;;
 	--version)
 		printf '%s\n' "$SHLII_VERSION"
 		exit 0
@@ -401,4 +443,11 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
-main
+if [ "$EXPORT_ONLY" = yes ]; then
+	if [ "$ROTATE" = yes ]; then
+		die "--export-only 不能与 --rotate 同用：前者不得更换凭据"
+	fi
+	export_only_main
+else
+	main
+fi

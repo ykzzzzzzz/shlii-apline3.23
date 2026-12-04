@@ -362,6 +362,9 @@ CERT_FINGERPRINT='AA:BB:CC:DD'
 CERT_PIN_B64='ZmFrZXBpbmJhc2U2NA=='
 CERT_PIN_HEX='aabbccdd'
 HY2_ENABLED=no
+CF_ENABLED=yes
+cf_export_reset
+CF_EXPORT_MODE=domain
 export_clients >/dev/null 2>&1
 if [ "$IS_WINDOWS" = yes ]; then
 	skip "Windows 下跳过导出文件权限位断言"
@@ -849,7 +852,103 @@ else
 	fail "deploy.sh 未处理关闭 Cloudflare 的清理"
 fi
 
-printf '\n[17] Alpine 版本闸门\n'
+printf '\n[17] Cloudflare 优选 IP 导出\n'
+state_defaults
+TCP_IN=60004
+TCP_OUT=60002
+PUBLIC_ADDR=203.0.113.10
+NODE_PREFIX=au
+CF_HOSTNAME=au.kaiyu.shop
+VLESS_UUID=00000000-0000-4000-8000-000000000000
+SNELL_PSK=FIXTURE_SNELL_PSK_DO_NOT_USE
+HY2_ENABLED=no
+CF_ENABLED=yes
+
+# 仓库自带的默认列表：10 个 IP，按最后一段命名
+CF_IPS_FILE=$REPO_DIR/cf-ips.txt
+cf_export_reset
+check_true "默认优选 IP 列表可载入" load_default_cf_ips
+CF_EXPORT_MODE=default
+check_eq 10 "$(cf_node_count)" "默认列表共 10 个 IP"
+check_eq 11 "$(export_node_count)" "Snell + 10 个 CF 节点共 11 个"
+check_true "节点名取 IP 最后一段" sh -c 'printf "%s\n" "$1" | grep -qx "au-cf-95 172.64.52.95"' sh "$(cf_node_records)"
+check_true "其余 IP 也各自成节点" sh -c 'printf "%s\n" "$1" | grep -qx "au-cf-34 108.162.194.34"' sh "$(cf_node_records)"
+
+export_clients >/dev/null 2>&1
+check_eq 10 "$(grep -c '^    type: vless$' "$EXPORT_DIR/clash.yaml")" "clash 生成 10 个 VLESS 节点"
+check_eq 10 "$(grep -c '^    server: "172.64.52.95"$\|^    server: "108.162.198.242"$\|^    server: "108.162.198.208"$\|^    server: "108.162.198.116"$\|^    server: "108.162.198.25"$\|^    server: "108.162.198.218"$\|^    server: "108.162.198.97"$\|^    server: "108.162.198.96"$\|^    server: "173.245.58.33"$\|^    server: "108.162.194.34"$' "$EXPORT_DIR/clash.yaml")" "clash 的 server 全部是优选 IP"
+check_eq 10 "$(grep -c '^    servername: "au.kaiyu.shop"$' "$EXPORT_DIR/clash.yaml")" "servername 全部是当前 Cloudflare 域名"
+check_eq 10 "$(grep -c '^        Host: "au.kaiyu.shop"$' "$EXPORT_DIR/clash.yaml")" "WS Host 全部是当前 Cloudflare 域名"
+check_eq 10 "$(grep -c '^    port: 443$' "$EXPORT_DIR/clash.yaml")" "端口全部为 443"
+check_eq 10 "$(grep -c '^      path: /cf$' "$EXPORT_DIR/clash.yaml")" "路径全部为 /cf"
+check_false "优选 IP 节点不跳过证书校验" grep -q 'skip-cert-verify: true' "$EXPORT_DIR/clash.yaml"
+check_eq 11 "$(sed -n '/proxy-groups:/,/^rules:/p' "$EXPORT_DIR/clash.yaml" | grep -c '^      - ')" "PROXY 组包含全部 11 个节点"
+check_true "PROXY 组含优选 IP 节点" grep -q '^      - au-cf-95$' "$EXPORT_DIR/clash.yaml"
+check_eq 10 "$(grep -c '^vless://' "$EXPORT_DIR/shadowrocket.txt")" "Shadowrocket 生成 10 条 VLESS 链接"
+check_true "Shadowrocket 链接用优选 IP 作地址" grep -q '^vless://.*@172.64.52.95:443?' "$EXPORT_DIR/shadowrocket.txt"
+check_true "Shadowrocket 链接的 SNI 与 Host 为域名" grep -q 'sni=au.kaiyu.shop&type=ws&host=au.kaiyu.shop&path=%2Fcf#au-cf-95' "$EXPORT_DIR/shadowrocket.txt"
+check_true "手填字段列出优选 IP 节点" grep -q 'au-cf-242 → 108.162.198.242' "$EXPORT_DIR/manual-fields.txt"
+check_true "手填字段标注导出模式" grep -q '导出模式：默认优选 IP' "$EXPORT_DIR/manual-fields.txt"
+check_true "完成摘要标注导出模式" sh -c 'printf "%s\n" "$1" | grep -q "默认优选 IP"' sh "$(print_export_summary)"
+
+# 自定义列表：注释、空行、空白、重复与非法条目
+_ips=$TMP/cf-ips-custom.txt
+printf '# 注释\n\n  1.2.3.4  \n1.2.3.4\n999.1.1.1\n1.2.3\n5.6.7.8 # 行尾注释\n' > "$_ips"
+CF_IPS_FILE=$_ips
+cf_export_reset
+check_true "自定义列表可载入" load_default_cf_ips
+check_eq 2 "$(cf_node_count)" "跳过注释、空行、重复与非法后剩 2 个"
+check_true "非法 IP 被跳过" sh -c 'printf "%s\n" "$1" | grep -qv "999.1.1.1"' sh "$(cf_node_records)"
+check_true "重复 IP 只保留一个" sh -c 'printf "%s\n" "$1" | grep -c "1.2.3.4" | grep -qx 1' sh "$(cf_node_records)"
+
+# 最后一段相同时追加序号，避免节点重名
+_ips2=$TMP/cf-ips-collide.txt
+printf '10.0.0.95\n10.0.1.95\n10.0.2.95\n' > "$_ips2"
+CF_IPS_FILE=$_ips2
+cf_export_reset
+load_default_cf_ips >/dev/null 2>&1
+check_eq 3 "$(cf_node_count)" "最后一段相同的三个 IP 都保留"
+check_true "重名节点追加序号" sh -c 'printf "%s\n" "$1" | grep -qx "au-cf-95-2 10.0.1.95"' sh "$(cf_node_records)"
+
+# 列表缺失：返回失败，由调用方回退为仅原始域名
+CF_IPS_FILE=$TMP/no-such-cf-ips.txt
+cf_export_reset
+check_false "列表缺失时载入失败" load_default_cf_ips
+
+# 仅原始域名模式
+cf_export_reset
+CF_EXPORT_MODE=domain
+check_eq 1 "$(cf_node_count)" "仅原始域名模式只有 1 个 CF 节点"
+check_true "仅原始域名模式用域名作 server" sh -c 'printf "%s\n" "$1" | grep -qx "au-cf au.kaiyu.shop"' sh "$(cf_node_records)"
+export_clients >/dev/null 2>&1
+check_eq 1 "$(grep -c '^    type: vless$' "$EXPORT_DIR/clash.yaml")" "仅原始域名模式导出 1 个 VLESS 节点"
+check_true "仅原始域名模式 server 为域名" grep -q '^    server: "au.kaiyu.shop"$' "$EXPORT_DIR/clash.yaml"
+
+# 手动输入：逐行读取，去重并拒绝非法值
+cf_export_reset
+ask_manual_cf_ips >/dev/null 2>&1 <<'EOF'
+1.2.3.4
+1.2.3.4
+not-an-ip
+
+EOF
+CF_EXPORT_MODE=manual
+check_eq 1 "$(cf_node_count)" "手动输入去重并拒绝非法值后剩 1 个"
+check_true "手动输入的节点按最后一段命名" sh -c 'printf "%s\n" "$1" | grep -qx "au-cf-4 1.2.3.4"' sh "$(cf_node_records)"
+
+# --export-only：不重装、不重启服务、不更换凭据
+check_false "--export-only 不能与 --rotate 同用" sh "$REPO_DIR/deploy.sh" --export-only --rotate
+check_true "--help 说明 --export-only" sh -c 'sh "$0" --help | grep -q -- --export-only' "$REPO_DIR/deploy.sh"
+if [ "$(id -u)" -ne 0 ]; then
+	check_false "非 root 执行 --export-only 被拒绝" sh "$REPO_DIR/deploy.sh" --export-only
+else
+	skip "当前以 root 运行，跳过 --export-only 的非 root 拒绝断言"
+fi
+
+CF_IPS_FILE=$SHLII_CF_IPS_FILE
+cf_export_reset
+
+printf '\n[18] Alpine 版本闸门\n'
 _rel=$TMP/alpine-release
 _version_check() {
 	sh -c '. "$0/lib/common.sh"; . "$0/lib/preflight.sh"; ALPINE_RELEASE_FILE="$1"; check_alpine_version' \
@@ -867,7 +966,7 @@ check_false "Alpine 3.20.x 被拒绝" _version_check
 rm -f "$_rel"
 check_false "缺少 alpine-release 时中止" _version_check
 
-printf '\n[18] 仓库自检\n'
+printf '\n[19] 仓库自检\n'
 if grep -rn 'set -x' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" >/dev/null 2>&1; then
 	fail "脚本不应开启 set -x（会泄露凭据）"
 else

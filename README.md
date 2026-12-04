@@ -21,8 +21,8 @@ sh ./deploy.sh
 ```
 
 - 全程需要**交互终端**（Tunnel token 要隐藏输入）。
-- `sh ./deploy.sh --help` 查看选项；`--rotate` 显式更换凭据。
-- 部署完成后仓库目录可以删除（服务定义已复制到 `/etc/init.d`）；但**重跑脚本需要它**。
+- `sh ./deploy.sh --help` 查看选项；`--rotate` 显式更换凭据；`--export-only` 只重新生成客户端导出。
+- 部署完成后仓库目录可以删除（服务定义已复制到 `/etc/init.d`）；但**重跑脚本需要它**，`--export-only` 也要靠它读取 `cf-ips.txt`。
 - 依赖（`curl`/`openssl`/`jq` 等）会在你确认之后按需 `apk add --no-cache`，不做系统升级。
   如果本机**已有** sing-box 配置，审阅它需要 `jq`：缺失时脚本会中止并提示先 `apk add --no-cache jq`，不做任何改动。
 
@@ -48,7 +48,8 @@ sh ./deploy.sh
 6. 公网入口地址（以厂商面板为准；脚本探测到的出口地址只作参考，不能替代入口地址）
 7. 节点名前缀
 8. 仅当启用 Cloudflare：公共 hostname、VLESS UUID（回车沿用已有 / 输入已有 UUID / 输入 `new` 生成新的）
-9. 仅当启用 Hysteria2：TLS SNI 与证书来源（自签并导出指纹，或使用你提供的证书与私钥）
+9. 仅当启用 Cloudflare：节点导出模式（默认优选 IP / 手动输入 IP / 仅原始域名，直接回车即默认优选 IP）
+10. 仅当启用 Hysteria2：TLS SNI 与证书来源（自签并导出指纹，或使用你提供的证书与私钥）
 
 随后打印脱敏摘要并要求确认；确认后才会备份、安装、校验、应用、自检、登记自启、生成导出。
 
@@ -56,6 +57,35 @@ sh ./deploy.sh
 
 脚本不会下载或启用 cloudflared，不询问 hostname 与 UUID，不生成 VLESS WS 入站，也不导出 `-cf` 节点（节点数为 1 或 2），并跳过回环 WebSocket 与 Connector 检查。
 如果上一轮启用过、本次选择关闭，脚本会在事务内停掉 `cloudflared-tunnel`、把它移出 `default` 运行级别并删除其服务定义（回滚会恢复）；`/usr/local/bin/cloudflared` 与 `/etc/cloudflared/token` 保留不删。
+
+## Cloudflare 节点导出模式
+
+启用 Cloudflare 时，导出会再问一次节点导出模式（**直接回车即默认优选 IP**）：
+
+| 模式 | 行为 |
+| --- | --- |
+| 1) 默认优选 IP | 读取仓库根目录的 [`cf-ips.txt`](cf-ips.txt)，每个 IP 生成一个独立节点 |
+| 2) 手动输入 IP | 逐行输入 IPv4，回车结束；格式非法会重问，重复会被忽略 |
+| 3) 仅原始域名 | 只生成一个以 Cloudflare 域名为 server 的节点 |
+
+每个优选 IP 生成一个独立的 VLESS WS TLS 节点：
+
+- 节点名取 IP 最后一段，如 `172.64.52.95` → `au-cf-95`（前缀为你的节点名前缀）；最后一段相同时自动追加 `-2`、`-3` 避免重名
+- `server` 为优选 IP，端口 `443`，`servername` / SNI / WS `Host` 均为当前 VPS 配置的 Cloudflare 域名，路径 `/cf`
+- **保持 TLS 证书校验**，不会写 `skip-cert-verify: true`
+- Clash 的 `PROXY` 选择组包含全部节点；`shadowrocket.txt` 与 `manual-fields.txt` 同步生成
+
+`cf-ips.txt` 的维护方式：每行一个 IPv4，`#` 之后为注释，空行忽略；格式非法或重复的条目会被跳过并告警。改完执行 `sh ./deploy.sh --export-only` 即可重新生成，不需要重装或重启服务。
+
+### `--export-only`
+
+```sh
+sh ./deploy.sh --export-only
+```
+
+只读取 `/root/sing-box/conf/managed.env` 里既有的端口、地址与凭据，重新生成 `/root/sing-box/client-export/` 下的三个文件。
+**不重装、不重启服务、不更换凭据**，也不会触碰 sing-box 配置、二进制、Cloudflare Tunnel 与厂商映射；不能与 `--rotate` 同用。
+缺少 `managed.env` 或缺少必要字段时会中止并说明原因。
 
 ## 部署结果
 
@@ -90,14 +120,14 @@ sh ./deploy.sh
 
 ## 客户端
 
-导出目录里有两个客户端可直接使用的文件（启用 Hysteria2 时为 3 个节点，否则 2 个）：
+导出目录里有三个文件。节点数 = 1（Snell）+ 1（Hysteria2，启用时）+ Cloudflare 节点数（优选 IP 模式下等于 IP 数量，仅域名模式为 1）：
 
-- `clash.yaml`：最小 Mihomo 配置，含 `PROXY` 选择组与 `MATCH,PROXY`
+- `clash.yaml`：最小 Mihomo 配置，含 `PROXY` 选择组与 `MATCH,PROXY`（选择组包含全部节点）
   - Snell：`type: snell`、`version: 4`、`udp: true`、`reuse: true`、端口为**外部** TCP 端口
   - Hysteria2：`skip-cert-verify: false` + `fingerprint`（证书 SHA256 指纹），不要改成跳过校验
-  - VLESS（仅启用 Cloudflare 时）：`port: 443`、`tls: true`、`network: ws`、`ws-opts.path: /cf`、`headers.Host`
-- `shadowrocket.txt`：Snell（`version=4`）、Hysteria2（`pinSHA256`）、VLESS WS 分享链接
-- `manual-fields.txt`：等价的手填字段，含两种形式的证书指纹
+  - VLESS（仅启用 Cloudflare 时）：`port: 443`、`tls: true`、`network: ws`、`ws-opts.path: /cf`、`headers.Host`；优选 IP 模式下每个 IP 一个节点，`server` 为 IP、`servername` 与 `Host` 为域名
+- `shadowrocket.txt`：Snell（`version=4`）、Hysteria2（`pinSHA256`）、每个 Cloudflare 节点一条 VLESS WS 分享链接
+- `manual-fields.txt`：等价的手填字段，含两种形式的证书指纹与 Cloudflare 节点列表
 
 分享链接与原始凭据同样敏感，不要贴到公开位置。
 
@@ -147,6 +177,7 @@ Snell 服务端使用 `version: 5`、客户端使用 `version: 4`，依据是 si
 - 真实 NAT VPS 的端口映射、Cloudflare Connector 注册、外部客户端端到端转发
 - **首次真实 VPS 部署在服务器自检阶段失败并已回滚**（进程查找与回环 WebSocket 两处缺陷）；修复后**尚未复测**，真实 `/proc`、真实 curl 与 OpenRC 启动时序仍属待实测
 - 不启用 Cloudflare 的整条路径（本地只覆盖配置生成、导出与状态读写）
+- **Cloudflare 优选 IP 导出与 `--export-only`**：本地只覆盖列表解析、去重、节点命名与三种导出文件的同步；优选 IP 是否真的比域名更快、以及这些节点在 Mihomo / Shadowrocket 上的实际连通性，均未在真实客户端验证
 - cgroup 128000000 字节上限下的内存表现（脚本只在 OpenRC 服务里设置了 `GOMEMLIMIT` / `GOGC` / `GODEBUG` 起始值，实测峰值待补）
 - Shadowrocket 真实 iOS 版本对 Snell 链接与 Hysteria2 `pinSHA256`（base64 还是十六进制）的解析
 - Mihomo 目标版本对 `clash.yaml` 的实际加载
@@ -168,10 +199,11 @@ lib/config.sh             凭据、证书、最小配置生成与候选校验
 lib/tunnel.sh             token 获取、落盘与 Connector 状态判定
 lib/service.sh            OpenRC 服务安装、启动与自启登记
 lib/verify.sh             服务器自检
-lib/export.sh             客户端导出
+lib/export.sh             客户端导出（含 Cloudflare 优选 IP 三种模式）
 openrc/sing-box           sing-box 服务定义
 openrc/cloudflared-tunnel cloudflared 服务定义
 versions.env              固定版本、资产与摘要
+cf-ips.txt                Cloudflare 默认优选 IP 列表（每行一个 IPv4，可含 # 注释）
 tests/run-tests.sh        本地测试
 tests/fixtures/           虚构凭据夹具
 tests/README.md           测试说明与待实测清单

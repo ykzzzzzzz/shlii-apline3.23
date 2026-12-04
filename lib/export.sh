@@ -1,5 +1,32 @@
 # 客户端导出：Mihomo clash.yaml、Shadowrocket 分享链接与手填字段。
 # 全部文件 0600 置于 0700 目录；终端只显示路径、端口与状态，不打印凭据。
+# Cloudflare 节点可按「默认优选 IP / 手动输入 IP / 仅原始域名」三种模式导出。
+
+: "${SHLII_CF_IPS_FILE:=$REPO_DIR/cf-ips.txt}"
+
+CF_IPS_FILE=$SHLII_CF_IPS_FILE
+CF_EXPORT_MODE=''
+CF_EXPORT_NODES=''
+
+# Cloudflare 节点数：优选 IP 模式按 IP 数量，仅域名模式为 1，未启用为 0
+cf_node_count() {
+	if [ "$CF_ENABLED" != yes ]; then
+		printf '0'
+		return 0
+	fi
+	if [ -z "$CF_EXPORT_NODES" ]; then
+		printf '1'
+		return 0
+	fi
+	_n=0
+	while IFS=' ' read -r _nm _srv; do
+		[ -n "$_nm" ] || continue
+		_n=$((_n + 1))
+	done <<EOF
+$CF_EXPORT_NODES
+EOF
+	printf '%s' "$_n"
+}
 
 export_node_count() {
 	_n=1
@@ -7,7 +34,7 @@ export_node_count() {
 		_n=$((_n + 1))
 	fi
 	if [ "$CF_ENABLED" = yes ]; then
-		_n=$((_n + 1))
+		_n=$((_n + $(cf_node_count)))
 	fi
 	printf '%s' "$_n"
 }
@@ -17,13 +44,171 @@ uri_escape() {
 	printf '%s' "$1" | sed -e 's|%|%25|g' -e 's|+|%2B|g' -e 's|/|%2F|g' -e 's|=|%3D|g'
 }
 
+_cf_name_taken() {
+	while IFS=' ' read -r _a _b; do
+		if [ "$_a" = "$1" ]; then
+			return 0
+		fi
+	done <<EOF
+$CF_EXPORT_NODES
+EOF
+	return 1
+}
+
+_cf_ip_seen() {
+	while IFS=' ' read -r _a _b; do
+		if [ "$_b" = "$1" ]; then
+			return 0
+		fi
+	done <<EOF
+$CF_EXPORT_NODES
+EOF
+	return 1
+}
+
+# 节点名取 IP 最后一段，如 172.64.52.95 → <前缀>-cf-95；重名时追加序号
+cf_node_add() {
+	_ip=$1
+	_last=${_ip##*.}
+	_name="${NODE_PREFIX}-cf-${_last}"
+	_i=2
+	while _cf_name_taken "$_name"; do
+		_name="${NODE_PREFIX}-cf-${_last}-${_i}"
+		_i=$((_i + 1))
+	done
+	CF_EXPORT_NODES="${CF_EXPORT_NODES}${_name} ${_ip}
+"
+}
+
+cf_export_reset() {
+	CF_EXPORT_MODE=''
+	CF_EXPORT_NODES=''
+}
+
+# 读取默认优选 IP 列表：跳过注释、空行、非法与重复条目
+load_default_cf_ips() {
+	cf_export_reset
+	if [ ! -f "$CF_IPS_FILE" ]; then
+		warn "未找到默认优选 IP 列表 $CF_IPS_FILE"
+		return 1
+	fi
+	while IFS= read -r _ln || [ -n "$_ln" ]; do
+		_ln=${_ln%%#*}
+		_ln=$(printf '%s' "$_ln" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+		[ -n "$_ln" ] || continue
+		if ! valid_ipv4 "$_ln"; then
+			warn "忽略 $CF_IPS_FILE 中的非法 IP：$_ln"
+			continue
+		fi
+		if _cf_ip_seen "$_ln"; then
+			warn "忽略 $CF_IPS_FILE 中的重复 IP：$_ln"
+			continue
+		fi
+		cf_node_add "$_ln"
+	done < "$CF_IPS_FILE"
+	if [ -z "$CF_EXPORT_NODES" ]; then
+		warn "$CF_IPS_FILE 中没有可用 IP"
+		return 1
+	fi
+	ok "已载入 $(cf_node_count) 个默认优选 IP"
+	return 0
+}
+
+ask_manual_cf_ips() {
+	cf_export_reset
+	printf '  逐行输入优选 IPv4，直接回车结束输入。\n' >&2
+	while :; do
+		ask "优选 IP（回车结束）" ''
+		[ -n "$REPLY_VALUE" ] || break
+		if ! valid_ipv4 "$REPLY_VALUE"; then
+			warn "不是合法 IPv4：$REPLY_VALUE"
+			continue
+		fi
+		if _cf_ip_seen "$REPLY_VALUE"; then
+			ok "已存在，忽略重复：$REPLY_VALUE"
+			continue
+		fi
+		cf_node_add "$REPLY_VALUE"
+	done
+	if [ -z "$CF_EXPORT_NODES" ]; then
+		die "没有输入任何有效 IP；如只需原始域名节点，请选择模式 3"
+	fi
+	ok "已录入 $(cf_node_count) 个优选 IP"
+}
+
+ask_cf_export_mode() {
+	cf_export_reset
+	if [ "$CF_ENABLED" != yes ]; then
+		CF_EXPORT_MODE=none
+		return 0
+	fi
+	printf '  Cloudflare 节点导出模式：\n' >&2
+	printf '    1) 默认优选 IP（%s）\n' "$CF_IPS_FILE" >&2
+	printf '    2) 手动输入 IP\n' >&2
+	printf '    3) 仅原始域名\n' >&2
+	while :; do
+		ask "请选择导出模式" "1"
+		case "$REPLY_VALUE" in
+		1)
+			if load_default_cf_ips; then
+				CF_EXPORT_MODE=default
+			else
+				warn "默认优选 IP 不可用，本次改为仅原始域名"
+				cf_export_reset
+				CF_EXPORT_MODE=domain
+			fi
+			return 0
+			;;
+		2)
+			ask_manual_cf_ips
+			CF_EXPORT_MODE=manual
+			return 0
+			;;
+		3)
+			CF_EXPORT_MODE=domain
+			return 0
+			;;
+		*)
+			warn "请输入 1、2 或 3"
+			;;
+		esac
+	done
+}
+
+cf_export_mode_label() {
+	case "$CF_EXPORT_MODE" in
+	default) printf '默认优选 IP' ;;
+	manual) printf '手动输入 IP' ;;
+	domain) printf '仅原始域名' ;;
+	none) printf '未启用 Cloudflare' ;;
+	*)
+		if [ -n "$CF_EXPORT_NODES" ]; then
+			printf '优选 IP'
+		else
+			printf '仅原始域名'
+		fi
+		;;
+	esac
+}
+
+# 逐行输出 "<节点名> <server>"；未选择模式或列表为空时退化为单个域名节点
+cf_node_records() {
+	if [ "$CF_ENABLED" != yes ]; then
+		return 0
+	fi
+	if [ -z "$CF_EXPORT_NODES" ]; then
+		printf '%s %s\n' "$(url_encode "${NODE_PREFIX}-cf")" "$CF_HOSTNAME"
+		return 0
+	fi
+	printf '%s' "$CF_EXPORT_NODES"
+}
+
 export_clients() {
 	phase "生成本机客户端导出"
 	ensure_dir "$EXPORT_DIR" 0700 || die "无法创建 $EXPORT_DIR"
 
 	N_SNELL=$(url_encode "${NODE_PREFIX}-snell")
 	N_HY2=$(url_encode "${NODE_PREFIX}-hy2")
-	N_CF=$(url_encode "${NODE_PREFIX}-cf")
 	_addr_uri=$(addr_for_uri "$PUBLIC_ADDR")
 
 	{
@@ -53,10 +238,11 @@ export_clients() {
 			printf '    alpn:\n'
 			printf '      - h3\n'
 		fi
-		if [ "$CF_ENABLED" = yes ]; then
-			printf '  - name: "%s"\n' "$N_CF"
+		cf_node_records | while IFS=' ' read -r _nm _srv; do
+			[ -n "$_nm" ] || continue
+			printf '  - name: "%s"\n' "$_nm"
 			printf '    type: vless\n'
-			printf '    server: "%s"\n' "$CF_HOSTNAME"
+			printf '    server: "%s"\n' "$_srv"
 			printf '    port: 443\n'
 			printf '    uuid: "%s"\n' "$VLESS_UUID"
 			printf '    udp: true\n'
@@ -67,7 +253,7 @@ export_clients() {
 			printf '      path: %s\n' "$VLESS_WS_PATH"
 			printf '      headers:\n'
 			printf '        Host: "%s"\n' "$CF_HOSTNAME"
-		fi
+		done
 		printf 'proxy-groups:\n'
 		printf '  - name: PROXY\n'
 		printf '    type: select\n'
@@ -76,9 +262,10 @@ export_clients() {
 		if [ "$HY2_ENABLED" = yes ]; then
 			printf '      - %s\n' "$N_HY2"
 		fi
-		if [ "$CF_ENABLED" = yes ]; then
-			printf '      - %s\n' "$N_CF"
-		fi
+		cf_node_records | while IFS=' ' read -r _nm _srv; do
+			[ -n "$_nm" ] || continue
+			printf '      - %s\n' "$_nm"
+		done
 		printf 'rules:\n'
 		printf '  - MATCH,PROXY\n'
 	} | write_private_file "$EXPORT_DIR/clash.yaml" 600 || die "无法写入 $EXPORT_DIR/clash.yaml"
@@ -94,9 +281,14 @@ export_clients() {
 				"$HY2_PASSWORD" "$_addr_uri" "$UDP_OUT" "$HY2_SNI" "$(uri_escape "$CERT_PIN_B64")" "$N_HY2"
 		fi
 		if [ "$CF_ENABLED" = yes ]; then
-			printf '# VLESS WS：经 Cloudflare，路径 %s\n' "$VLESS_WS_PATH"
-			printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%%2Fcf#%s\n' \
-				"$VLESS_UUID" "$CF_HOSTNAME" "$CF_HOSTNAME" "$CF_HOSTNAME" "$N_CF"
+			printf '# VLESS WS：经 Cloudflare，端口 443，SNI 与 Host 均为 %s，路径 %s\n' \
+				"$CF_HOSTNAME" "$VLESS_WS_PATH"
+			cf_node_records | while IFS=' ' read -r _nm _srv; do
+				[ -n "$_nm" ] || continue
+				printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%s#%s\n' \
+					"$VLESS_UUID" "$_srv" "$CF_HOSTNAME" "$CF_HOSTNAME" \
+					"$(uri_escape "$VLESS_WS_PATH")" "$_nm"
+			done
 		fi
 	} | write_private_file "$EXPORT_DIR/shadowrocket.txt" 600 || die "无法写入 $EXPORT_DIR/shadowrocket.txt"
 
@@ -123,11 +315,16 @@ export_clients() {
 		fi
 		if [ "$CF_ENABLED" = yes ]; then
 			printf '\n[VLESS WS，经 Cloudflare]\n'
-			printf '  服务器：%s\n' "$CF_HOSTNAME"
+			printf '  导出模式：%s\n' "$(cf_export_mode_label)"
 			printf '  端口：443\n'
 			printf '  UUID：%s\n' "$VLESS_UUID"
-			printf '  TLS：开启；SNI：%s\n' "$CF_HOSTNAME"
+			printf '  TLS：开启并保持证书校验（不要跳过）；SNI：%s\n' "$CF_HOSTNAME"
 			printf '  传输：WebSocket；路径：%s；Host：%s\n' "$VLESS_WS_PATH" "$CF_HOSTNAME"
+			printf '  节点列表（名称 → server）：\n'
+			cf_node_records | while IFS=' ' read -r _nm _srv; do
+				[ -n "$_nm" ] || continue
+				printf '    %s → %s\n' "$_nm" "$_srv"
+			done
 			printf '\n[Cloudflare 后台]\n'
 			printf '  公共 hostname：%s\n' "$CF_HOSTNAME"
 			printf '  Service URL：http://127.0.0.1:%s\n' "$VLESS_WS_PORT"
@@ -153,7 +350,9 @@ print_export_summary() {
 		printf '（未启用 UDP Hysteria2）\n'
 	fi
 	if [ "$CF_ENABLED" = yes ]; then
-		printf '  Cloudflare：%s → http://127.0.0.1:%s%s\n' "$CF_HOSTNAME" "$VLESS_WS_PORT" "$VLESS_WS_PATH"
+		printf '  Cloudflare：%s → http://127.0.0.1:%s%s（%s，%s 个节点）\n' \
+			"$CF_HOSTNAME" "$VLESS_WS_PORT" "$VLESS_WS_PATH" \
+			"$(cf_export_mode_label)" "$(cf_node_count)"
 	else
 		printf '  Cloudflare：未启用（无 VLESS WS 节点）\n'
 	fi

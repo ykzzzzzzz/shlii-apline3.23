@@ -11,6 +11,7 @@
 : "${SHLII_VLESS_WS_PATH:=/cf}"
 : "${SHLII_PROC_DIR:=/proc}"
 : "${ROTATE:=no}"
+: "${EXPORT_ONLY:=no}"
 
 BASE_DIR=$SHLII_BASE_DIR
 BIN_PATH=$BASE_DIR/sing-box
