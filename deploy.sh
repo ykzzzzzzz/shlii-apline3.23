@@ -1,5 +1,5 @@
 #!/bin/sh
-# 一键部署：Alpine 3.23 x86_64 NAT VPS 上的 sing-box（Snell / 可选 Hysteria2 / VLESS-WS）与 cloudflared。
+# 一键部署：Alpine 3.21 / 3.23 x86_64 NAT VPS 上的 sing-box（Snell / 可选 Hysteria2 / VLESS-WS）与 cloudflared。
 # 用法：sh ./deploy.sh [--rotate] [--version] [--help]
 set -eu
 

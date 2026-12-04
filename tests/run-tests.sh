@@ -849,7 +849,25 @@ else
 	fail "deploy.sh 未处理关闭 Cloudflare 的清理"
 fi
 
-printf '\n[17] 仓库自检\n'
+printf '\n[17] Alpine 版本闸门\n'
+_rel=$TMP/alpine-release
+_version_check() {
+	sh -c '. "$0/lib/common.sh"; . "$0/lib/preflight.sh"; ALPINE_RELEASE_FILE="$1"; check_alpine_version' \
+		"$REPO_DIR" "$_rel" >/dev/null 2>&1
+}
+
+printf '3.23.4\n' > "$_rel"
+check_true "Alpine 3.23.x 通过预检" _version_check
+printf '3.21.3\n' > "$_rel"
+check_true "Alpine 3.21.x 通过预检" _version_check
+printf '3.22.1\n' > "$_rel"
+check_false "Alpine 3.22.x 被拒绝" _version_check
+printf '3.20.6\n' > "$_rel"
+check_false "Alpine 3.20.x 被拒绝" _version_check
+rm -f "$_rel"
+check_false "缺少 alpine-release 时中止" _version_check
+
+printf '\n[18] 仓库自检\n'
 if grep -rn 'set -x' "$REPO_DIR/deploy.sh" "$REPO_DIR/lib" "$REPO_DIR/openrc" >/dev/null 2>&1; then
 	fail "脚本不应开启 set -x（会泄露凭据）"
 else

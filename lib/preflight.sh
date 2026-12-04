@@ -26,6 +26,28 @@ _mig_note() {
   $1"
 }
 
+: "${SHLII_ALPINE_RELEASE:=/etc/alpine-release}"
+
+ALPINE_RELEASE_FILE=$SHLII_ALPINE_RELEASE
+ALPINE_VERSION=''
+
+# 支持的发行版本：3.21.x 与 3.23.x（x86_64）。其余版本一律中止，不做任何改动。
+check_alpine_version() {
+	ALPINE_VERSION=''
+	if [ -r "$ALPINE_RELEASE_FILE" ]; then
+		ALPINE_VERSION=$(cat "$ALPINE_RELEASE_FILE")
+	fi
+	[ -n "$ALPINE_VERSION" ] || die "未找到 $ALPINE_RELEASE_FILE：本脚本只覆盖 Alpine 3.21.x / 3.23.x x86_64"
+	case "$ALPINE_VERSION" in
+	3.23.*) ok "Alpine $ALPINE_VERSION" ;;
+	3.21.*)
+		ok "Alpine $ALPINE_VERSION"
+		warn "Alpine 3.21 尚未在真实机器上验证；sing-box 与 cloudflared 资产安装时会重新计算摘要并实际执行版本检查，不兼容会中止且不做改动"
+		;;
+	*) die "当前 Alpine 版本为 $ALPINE_VERSION，本脚本只覆盖 3.21.x 与 3.23.x" ;;
+	esac
+}
+
 preflight_run() {
 	phase "预检（只读）"
 	if [ "$(id -u)" -ne 0 ]; then
@@ -33,22 +55,14 @@ preflight_run() {
 	fi
 	ok "root 身份"
 
-	ALPINE_VERSION=''
-	if [ -r /etc/alpine-release ]; then
-		ALPINE_VERSION=$(cat /etc/alpine-release)
-	fi
-	[ -n "$ALPINE_VERSION" ] || die "未找到 /etc/alpine-release：首版只覆盖 Alpine 3.23.x x86_64"
-	case "$ALPINE_VERSION" in
-	3.23.*) ok "Alpine $ALPINE_VERSION" ;;
-	*) die "当前 Alpine 版本为 $ALPINE_VERSION，首版只覆盖 3.23.x" ;;
-	esac
+	check_alpine_version
 
 	_arch=$(uname -m)
-	[ "$_arch" = x86_64 ] || die "当前架构为 $_arch，首版只覆盖 x86_64"
+	[ "$_arch" = x86_64 ] || die "当前架构为 $_arch，本脚本只覆盖 x86_64"
 	ok "架构 $_arch"
 
-	[ -d /etc/init.d ] || die "缺少 /etc/init.d：首版依赖 OpenRC"
-	has_cmd rc-update || die "未找到 rc-update：首版依赖 OpenRC"
+	[ -d /etc/init.d ] || die "缺少 /etc/init.d：依赖 OpenRC"
+	has_cmd rc-update || die "未找到 rc-update：依赖 OpenRC"
 	ok "OpenRC 可用"
 
 	if is_tty; then

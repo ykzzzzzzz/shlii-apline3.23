@@ -1,5 +1,5 @@
 # 通用工具：路径常量、日志、输入校验、交互、原子写入、锁。
-# 仅依赖 POSIX sh 与 BusyBox 工具，Alpine 3.23 的 ash 可直接运行。
+# 仅依赖 POSIX sh 与 BusyBox 工具，Alpine 3.21 / 3.23 的 ash 可直接运行。
 
 : "${SHLII_BASE_DIR:=/root/sing-box}"
 : "${SHLII_CF_DIR:=/etc/cloudflared}"

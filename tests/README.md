@@ -30,14 +30,15 @@ sh tests/run-tests.sh
 | 14 | 回环 WebSocket 自检：HTTP 状态码与 curl 退出码分离；**curl 返回 101 且退出码 28 判定成功**；非 101、无输出、非 `/cf` 路径返回 101 均判失败；Cloudflare 未启用时跳过 |
 | 15 | 监听归属与就绪重试：监听必须归属本脚本的 sing-box PID（`pid=` 记号精确匹配，4242 不会命中 42421）；进程稍晚出现时在有限次数内重试成功 |
 | 16 | Cloudflare 开关：关闭时不生成 VLESS WS 入站、不导出对应节点、节点数 1 或 2、`managed.env` 记录 `CF_ENABLED` |
-| 17 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
+| 17 | Alpine 版本闸门：3.21.x 与 3.23.x 放行，3.20 / 3.22 与缺失 `alpine-release` 时中止 |
+| 18 | 仓库自检：无 `set -x`、无仅跳过校验的导出、无硬编码 token、`--version` / `--help` / 未知参数 |
 
 ### 本次本地结果
 
 环境：Windows 11 + Git Bash（`sh` 为 GNU bash 5.2 POSIX 模式），未使用 WSL、未使用 Docker。
 
 ```
-结果：通过 164，失败 0，跳过 5
+结果：通过 169，失败 0，跳过 5
 ```
 
 跳过的 5 项及原因：
@@ -88,12 +89,13 @@ sh tests/run-tests.sh
 - 新增「是否启用 Cloudflare Tunnel」选项。选否时：不下载/不启用 cloudflared、不询问 hostname 与 UUID、不生成 VLESS WS 入站、不导出对应节点、不做回环 WS 与 Connector 检查；本次关闭而上一轮启用过时会停用并移除 `cloudflared-tunnel` 服务定义与自启登记（二进制与 token 文件保留）。
 
 
-## 待实测清单（必须在真实 Alpine 3.23 NAT VPS 上完成）
+## 待实测清单（必须在真实 Alpine NAT VPS 上完成）
 
 以下各项**本次均未执行**，状态一律为「待实测」。请在 VPS 上跑完后，把结果与证据（日志片段、`rc-service status`、`ss -lntup`、客户端截图）补进本文件。
 
 | 项目 | 验收方式 | 状态 |
 | --- | --- | --- |
+| Alpine 3.21 全流程 | 预检放行 3.21.x；候选 sing-box / cloudflared 能在 3.21 的 musl 上执行并通过版本检查；服务、监听、自检、导出均正常 | 待实测（版本闸门已放行，真实机器未验证） |
 | 全新安装：TCP + Cloudflare | 监听集合恰为 `TCP_IN/tcp` 与 `127.0.0.1:10001/tcp`；导出 2 个节点 | 待实测 |
 | 全新安装：TCP + UDP + Cloudflare | 监听集合恰为三项；导出 3 个节点 | 待实测 |
 | 全新安装：不启用 Cloudflare | 只监听 `TCP_IN/tcp`（启用 UDP 时再加 `UDP_IN/udp`）；不安装 `cloudflared-tunnel`；导出 1 或 2 个节点 | 待实测（新增选项，本地仅覆盖纯函数） |

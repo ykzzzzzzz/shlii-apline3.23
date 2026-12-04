@@ -1,6 +1,6 @@
 # shlii-apline3.23
 
-在 **Alpine 3.23.x x86_64 NAT VPS**（musl、BusyBox `ash`、OpenRC、cgroup 内存硬上限约 122 MiB）上，一条命令完成：
+在 **Alpine 3.21.x / 3.23.x x86_64 NAT VPS**（musl、BusyBox `ash`、OpenRC、cgroup 内存硬上限约 122 MiB）上，一条命令完成：
 
 - 安装并配置 **sing-box**：Snell（TCP，必选）、Hysteria2（UDP，可选）、VLESS over WebSocket（仅回环 `127.0.0.1:10001`，路径 `/cf`）
 - 安装并配置 **cloudflared**：以 HTTP/2 连接 Cloudflare 边缘，把公共 hostname 转发到回环源站
@@ -30,7 +30,7 @@ sh ./deploy.sh
 
 | 条件 | 说明 |
 | --- | --- |
-| 系统 | Alpine 3.23.x，`uname -m` 为 `x86_64`，OpenRC 可用 |
+| 系统 | Alpine 3.21.x 或 3.23.x，`uname -m` 为 `x86_64`，OpenRC 可用；其它版本会在预检阶段中止且不做任何改动 |
 | 权限 | root |
 | 终端 | 交互式 TTY（用于隐藏输入 token） |
 | 厂商面板 | 能把外部端口映射到本机内部端口；TCP 与 UDP 可使用相同或不同端口号 |
@@ -143,6 +143,7 @@ Snell 服务端使用 `version: 5`、客户端使用 `version: 4`，依据是 si
 本仓库的自动化测试只覆盖静态与纯函数逻辑（`sh tests/run-tests.sh`）。以下内容**尚未在真实环境验证**，完整清单与验收方式见 [`tests/README.md`](tests/README.md)：
 
 - 真实 Alpine 3.23 / BusyBox ash / OpenRC 上的安装、启动、自启与重启复检
+- **Alpine 3.21 全流程**：版本闸门已放行 3.21.x，但真实机器上的 musl / BusyBox / OpenRC 行为、以及固定版本的 sing-box（musl 资产）与 cloudflared 能否在 3.21 上正常执行，均未验证。脚本会在安装阶段重新计算摘要并实际执行候选二进制的版本检查，不兼容即中止且不做改动
 - 真实 NAT VPS 的端口映射、Cloudflare Connector 注册、外部客户端端到端转发
 - **首次真实 VPS 部署在服务器自检阶段失败并已回滚**（进程查找与回环 WebSocket 两处缺陷）；修复后**尚未复测**，真实 `/proc`、真实 curl 与 OpenRC 启动时序仍属待实测
 - 不启用 Cloudflare 的整条路径（本地只覆盖配置生成、导出与状态读写）
