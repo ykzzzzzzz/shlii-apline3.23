@@ -4,6 +4,9 @@
 
 : "${SHLII_READY_RETRIES:=10}"
 : "${SHLII_READY_DELAY:=1}"
+: "${REALITY_ENABLED:=no}"
+: "${PREV_REALITY_ENABLED:=no}"
+: "${PREV_REALITY_IN:=}"
 
 LISTEN_TABLE=''
 
@@ -106,6 +109,23 @@ _verify_listeners_once() {
 			_fail=1
 		else
 			ok "已停用的 $PREV_UDP_IN/udp 未监听"
+		fi
+	fi
+
+	if [ "$REALITY_ENABLED" = yes ]; then
+		if listener_matches tcp "$REALITY_IN" 0.0.0.0 "$_pids"; then
+			ok "VLESS REALITY 监听 tcp $REALITY_IN"
+		else
+			warn "缺少预期监听 tcp $REALITY_IN（归属 PID $_pids）"
+			_fail=1
+		fi
+	elif [ "$PREV_REALITY_ENABLED" = yes ] && [ -n "$PREV_REALITY_IN" ] &&
+		[ "$PREV_REALITY_IN" != "$TCP_IN" ] && [ "$PREV_REALITY_IN" != "$VLESS_WS_PORT" ]; then
+		if port_listening tcp "$PREV_REALITY_IN"; then
+			warn "VLESS REALITY 已停用，但 $PREV_REALITY_IN/tcp 仍在监听"
+			_fail=1
+		else
+			ok "已停用的 $PREV_REALITY_IN/tcp 未监听"
 		fi
 	fi
 

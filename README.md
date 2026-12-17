@@ -2,7 +2,7 @@
 
 在 **Alpine 3.21.x / 3.23.x x86_64 NAT VPS**（musl、BusyBox `ash`、OpenRC、cgroup 内存硬上限约 122 MiB）上，一条命令完成：
 
-- 安装并配置 **sing-box**：Snell（TCP，必选）、Hysteria2（UDP，可选）、VLESS over WebSocket（仅回环 `127.0.0.1:10001`，路径 `/cf`）
+- 安装并配置 **sing-box**：Snell（TCP，必选）、Hysteria2（UDP，可选）、VLESS REALITY（TCP，可选，默认关闭，SNI 默认 `www.npmjs.com`）、VLESS over WebSocket（仅回环 `127.0.0.1:10001`，路径 `/cf`）
 - 安装并配置 **cloudflared**：以 HTTP/2 连接 Cloudflare 边缘，把公共 hostname 转发到回环源站
 - 注册 OpenRC 开机自启（`sing-box`、`cloudflared-tunnel`）
 - 生成本机客户端导出：Mihomo `clash.yaml`、Shadowrocket 分享链接、手填字段
@@ -41,15 +41,17 @@ sh ./deploy.sh
 顺序固定，第一个问题就是 UDP 开关：
 
 1. 是否启用 UDP Hysteria2？（首次安装默认 **否**）
-2. 是否启用 Cloudflare Tunnel（经 Cloudflare 的 VLESS WS 节点）？（默认 **是**；选否则跳过后面第 7、8 项与全部 cloudflared 步骤）
-3. Snell TCP 内部端口（默认 `60004`；不得与 `10001/tcp` 冲突）
-4. Snell TCP 外部端口（必填，厂商面板映射）
-5. 仅当启用 Hysteria2：UDP 内部端口（默认 `60002`）、UDP 外部端口（必填）
-6. 公网入口地址（以厂商面板为准；脚本探测到的出口地址只作参考，不能替代入口地址）
-7. 节点名前缀
-8. 仅当启用 Cloudflare：公共 hostname、VLESS UUID（回车沿用已有 / 输入已有 UUID / 输入 `new` 生成新的）
-9. 仅当启用 Cloudflare：节点导出模式（默认优选 IP / 手动输入 IP / 仅原始域名，直接回车即默认优选 IP）
-10. 仅当启用 Hysteria2：TLS SNI 与证书来源（自签并导出指纹，或使用你提供的证书与私钥）
+2. 是否启用 Cloudflare Tunnel（经 Cloudflare 的 VLESS WS 节点）？（默认 **是**；选否则跳过后面 Cloudflare hostname/UUID/导出模式与全部 cloudflared 步骤）
+3. 是否启用 VLESS REALITY？（首次安装默认 **否**；重跑时默认沿用上次选择）
+4. Snell TCP 内部端口（默认 `60004`；不得与 `10001/tcp` 冲突）
+5. Snell TCP 外部端口（必填，厂商面板映射）
+6. 仅当启用 Hysteria2：UDP 内部端口（默认 `60002`）、UDP 外部端口（必填）
+7. 仅当启用 REALITY：TCP 内部端口（默认 `60003`；接管卖家旧 REALITY 时默认沿用其监听端口；不得与 Snell 内部端口及 `10001/tcp` 冲突）、TCP 外部端口（必填，厂商面板映射；不得与 Snell 外部端口相同）、SNI（伪装目标域名，默认 `www.npmjs.com`，可改）
+8. 公网入口地址（以厂商面板为准；脚本探测到的出口地址只作参考，不能替代入口地址）
+9. 节点名前缀
+10. 仅当启用 Cloudflare：公共 hostname、VLESS UUID（回车沿用已有 / 输入已有 UUID / 输入 `new` 生成新的）
+11. 仅当启用 Cloudflare：节点导出模式（默认优选 IP / 手动输入 IP / 仅原始域名，直接回车即默认优选 IP）
+12. 仅当启用 Hysteria2：TLS SNI 与证书来源（自签并导出指纹，或使用你提供的证书与私钥）
 
 随后打印脱敏摘要并要求确认；确认后才会备份、安装、校验、应用、自检、登记自启、生成导出。
 
@@ -57,6 +59,10 @@ sh ./deploy.sh
 
 脚本不会下载或启用 cloudflared，不询问 hostname 与 UUID，不生成 VLESS WS 入站，也不导出 `-cf` 节点（节点数为 1 或 2），并跳过回环 WebSocket 与 Connector 检查。
 如果上一轮启用过、本次选择关闭，脚本会在事务内停掉 `cloudflared-tunnel`、把它移出 `default` 运行级别并删除其服务定义（回滚会恢复）；`/usr/local/bin/cloudflared` 与 `/etc/cloudflared/token` 保留不删。
+
+### VLESS REALITY（可选）
+
+启用后新增一个 `reality-in` 入站：`0.0.0.0` 监听内部 TCP 端口，`flow: xtls-rprx-vision`，TLS `server_name` 与 REALITY `handshake.server` 均为所选 SNI、`handshake.server_port` 为 443。UUID、X25519 密钥对与 `short_id` 独立生成（密钥对由已是依赖的 openssl 生成），保存在 `managed.env`（0600）；重跑默认沿用，只有 `--rotate` 才更换（更换后旧客户端必须更新 UUID/公钥/short_id）。私钥只出现在服务端配置与 `managed.env` 中，终端摘要只显示脱敏形式，客户端导出只含公钥。关闭 REALITY 后重跑会撤掉其监听与导出节点，自检会确认旧内部端口已不再监听。
 
 ## Cloudflare 节点导出模式
 
@@ -106,11 +112,12 @@ sh ./deploy.sh --export-only
 
 - `TCP_IN/tcp`（Snell，服务端 `version: 5`，客户端 `version: 4`）
 - `UDP_IN/udp`（Hysteria2，仅启用时）
+- `REALITY_IN/tcp`（VLESS REALITY，仅启用时；默认内部端口 `60003`）
 - `127.0.0.1:10001/tcp`（VLESS WS，路径 `/cf`，仅供 cloudflared 回环访问；仅启用 Cloudflare 时）
 
 ## 你必须手动完成的两件事
 
-1. **厂商面板端口映射**：把外部 TCP 端口映射到本机 `TCP_IN/tcp`；启用 Hysteria2 时再把外部 UDP 端口映射到 `UDP_IN/udp`。脚本不检测也不修改面板。
+1. **厂商面板端口映射**：把外部 TCP 端口映射到本机 `TCP_IN/tcp`；启用 Hysteria2 时再把外部 UDP 端口映射到 `UDP_IN/udp`；启用 REALITY 时再把其外部 TCP 端口映射到 `REALITY_IN/tcp`（与 Snell 的外部 TCP 端口不能相同）。脚本不检测也不修改面板。
 2. **Cloudflare Zero Trust**（仅在启用 Cloudflare 时）：把公共 hostname 的 **Service URL 设为 `http://127.0.0.1:10001`**（不是 443，不是 44444）。
    - 客户端使用 `<hostname>:443`、TLS、SNI 与 WS Host 均为该 hostname、路径 `/cf`。
    - 如果该 hostname 以前指向 `44444`，或带有路径匹配规则，需要在后台自行修正。
@@ -120,13 +127,14 @@ sh ./deploy.sh --export-only
 
 ## 客户端
 
-导出目录里有三个文件。节点数 = 1（Snell）+ 1（Hysteria2，启用时）+ Cloudflare 节点数（优选 IP 模式下等于 IP 数量，仅域名模式为 1）：
+导出目录里有三个文件。节点数 = 1（Snell）+ 1（Hysteria2，启用时）+ 1（REALITY，启用时）+ Cloudflare 节点数（优选 IP 模式下等于 IP 数量，仅域名模式为 1）：
 
 - `clash.yaml`：最小 Mihomo 配置，含 `PROXY` 选择组与 `MATCH,PROXY`（选择组包含全部节点）
   - Snell：`type: snell`、`version: 4`、`udp: true`、`reuse: true`、端口为**外部** TCP 端口
   - Hysteria2：`skip-cert-verify: false` + `fingerprint`（证书 SHA256 指纹），不要改成跳过校验
+  - VLESS REALITY（仅启用时）：节点名 `<前缀>-reality`，`network: tcp`、`tls: true`、`udp: false`、`flow: xtls-rprx-vision`、`servername` 为 SNI、`client-fingerprint: chrome`、`reality-opts.public-key` / `short-id`，端口为**外部** TCP 端口
   - VLESS（仅启用 Cloudflare 时）：`port: 443`、`tls: true`、`network: ws`、`ws-opts.path: /cf`、`headers.Host`；优选 IP 模式下每个 IP 一个节点，`server` 为 IP、`servername` 与 `Host` 为域名
-- `shadowrocket.txt`：Snell（`version=4`）、Hysteria2（`pinSHA256`）、每个 Cloudflare 节点一条 VLESS WS 分享链接
+- `shadowrocket.txt`：Snell（`version=4`）、Hysteria2（`pinSHA256`）、VLESS REALITY 分享链接（`security=reality`，含 `sni`/`pbk`/`sid`/`fp=chrome`/`flow`，仅启用时）、每个 Cloudflare 节点一条 VLESS WS 分享链接
 - `manual-fields.txt`：等价的手填字段，含两种形式的证书指纹与 Cloudflare 节点列表
 
 分享链接与原始凭据同样敏感，不要贴到公开位置。
@@ -137,9 +145,9 @@ sh ./deploy.sh --export-only
 - 重跑时端口、选项、凭据从 `managed.env` 或既有配置恢复；同参数不会新增入站、不会重复注册服务、不会无谓重启。
 - 只有显式选择才更换凭据：`--rotate`，或在 UUID 提问时输入 `new`。
 - 只改外部端口时，仅更新导出与受管参数。
-- 显式关闭 Hysteria2 会撤掉其监听与导出节点。
-- 迁移卖家旧部署（`sb6.sh`）时：按入站类型 / tag / 实际端口识别，列出将被停用的入站（REALITY、TUIC、Snell v6），其余服务与文件保持不动；遇到无法识别的入站、非 `direct` 出站或自定义路由规则时**立即停止且不做任何改动**。
-- 迁移审阅是「宁可中止，不可静默丢配置」：受管入站（Snell v5 / Hysteria2 / VLESS WS）出现多个同类入站、多个用户、白名单之外的自定义字段、Hysteria2 未启用 TLS 或证书路径不在本脚本管理范围内、VLESS WS 端口或路径与固定的 `10001` / `/cf` 不一致时，一律**中止且不做任何改动**，并点名具体入站、用户数或字段名，交由人工处理。脚本绝不会只保留第一个凭据再重建单用户配置。
+- 显式关闭 Hysteria2 或 REALITY 会撤掉其监听与导出节点。
+- 迁移卖家旧部署（`sb6.sh`）时：按入站类型 / tag / 实际端口识别，列出将被停用的入站（REALITY、TUIC、Snell v6），其余服务与文件保持不动；遇到无法识别的入站、非 `direct` 出站或自定义路由规则时**立即停止且不做任何改动**。卖家旧 REALITY 若本次选择启用 REALITY，会尽量接管其内部监听端口、UUID、私钥（公钥由私钥推导）与 `short_id`；SNI 不接管，默认改用 `www.npmjs.com`（可在提问时改回），外部映射端口仍需在提问时确认。私钥格式无法识别时生成新密钥对并明确警告。
+- 迁移审阅是「宁可中止，不可静默丢配置」：受管入站（Snell v5 / Hysteria2 / VLESS WS / tag 为 `reality-in` 的 VLESS REALITY）出现多个同类入站、多个用户、白名单之外的自定义字段、Hysteria2 未启用 TLS 或证书路径不在本脚本管理范围内、VLESS WS 端口或路径与固定的 `10001` / `/cf` 不一致、REALITY 的 flow 不是 `xtls-rprx-vision` 或 `server_name` 与 handshake 不一致时，一律**中止且不做任何改动**，并点名具体入站、用户数或字段名，交由人工处理。脚本绝不会只保留第一个凭据再重建单用户配置。
 - 迁移时确实会改变的受管项（例如监听地址统一为 `0.0.0.0`、VLESS WS 收紧到 `127.0.0.1`）会在摘要前逐条列出。
 - 备份带时间戳、放在私有目录；二进制采用「移走旧文件」而非复制，回滚时原样恢复。
 - 事务保护在**备份完成后立即开启**，一直持续到自启登记与客户端导出全部成功才关闭：证书生成或覆盖、候选二进制、Tunnel token、配置、服务定义与自启状态的每一次写入都在回滚范围内；候选文件与工作目录在回滚时一律清除。
@@ -181,6 +189,7 @@ Snell 服务端使用 `version: 5`、客户端使用 `version: 4`，依据是 si
 - cgroup 128000000 字节上限下的内存表现（脚本只在 OpenRC 服务里设置了 `GOMEMLIMIT` / `GOGC` / `GODEBUG` 起始值，实测峰值待补）
 - Shadowrocket 真实 iOS 版本对 Snell 链接与 Hysteria2 `pinSHA256`（base64 还是十六进制）的解析
 - Mihomo 目标版本对 `clash.yaml` 的实际加载
+- **VLESS REALITY 真实连通性**：本地测试只覆盖配置/导出/状态/识别逻辑；真实 NAT VPS 上 REALITY 入站的外部映射、SNI 目标站可达性、Mihomo/Shadowrocket 真实客户端握手与晚高峰表现均未实测
 
 另外：
 

@@ -136,5 +136,6 @@ sh tests/run-tests.sh
 - `two-snell-v5.json`：两个 Snell v5 入站，用于验证多同类入站会中止
 - `hy2-two-users.json`：Hysteria2 两个用户，用于验证多用户会中止
 - `snell-custom-fields.json`：Snell v5 带 `network` / `obfs` 等白名单外字段，用于验证自定义字段会中止
-- `managed.env.sample`：受管状态样例
+- `managed-reality.json`：本脚本生成的受管配置（Snell v5 + tag `reality-in` 的 VLESS REALITY + VLESS WS），用于验证重跑识别与幂等
+- `managed.env.sample`：受管状态样例（含 REALITY 字段）
 - `token.sample`：虚构 token

@@ -988,6 +988,298 @@ check_eq "$SHLII_VERSION" "$_out" "--version 输出脚本版本"
 if sh "$REPO_DIR/deploy.sh" --help >/dev/null 2>&1; then pass "--help 正常退出"; else fail "--help 退出异常"; fi
 if sh "$REPO_DIR/deploy.sh" --bogus >/dev/null 2>&1; then fail "未知参数应被拒绝"; else pass "未知参数被拒绝"; fi
 
+printf '\n[20] VLESS REALITY（可选入站）\n'
+check_true "REALITY 密钥格式合法（43 字符 base64url）" valid_reality_key abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ
+check_false "REALITY 密钥过短非法" valid_reality_key abc
+check_false "REALITY 密钥含非法字符非法" valid_reality_key 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP+'
+check_true "short_id 合法" valid_short_id 0123abcd
+check_false "short_id 奇数位非法" valid_short_id 0123abc
+check_false "short_id 超长非法" valid_short_id 0123456789abcdef01
+check_false "short_id 非十六进制非法" valid_short_id xyz
+check_true "默认 SNI www.npmjs.com 合法" valid_fqdn www.npmjs.com
+check_false "SNI 单标签非法" valid_fqdn npmjs
+check_false "SNI 含下划线非法" valid_fqdn www_npmjs.com
+
+printf '60004\n60003\n' > "$TMP/in_rport1"
+ask_port "REALITY 内部端口" '' 1 tcp "10001 60004" 0 < "$TMP/in_rport1" >/dev/null 2>&1
+check_eq 60003 "$REPLY_VALUE" "REALITY 内部端口不得与 Snell 内部端口冲突"
+printf '62004\n62003\n' > "$TMP/in_rport2"
+ask_port "REALITY 外部端口" '' 1 tcp "62004" 0 < "$TMP/in_rport2" >/dev/null 2>&1
+check_eq 62003 "$REPLY_VALUE" "REALITY 外部端口不得与 Snell 外部端口冲突"
+
+# 状态往返
+state_defaults
+REALITY_ENABLED=yes
+REALITY_IN=60003
+REALITY_OUT=62003
+REALITY_SNI=www.npmjs.com
+REALITY_UUID=44444444-4444-4444-8444-444444444444
+REALITY_PRIVATE_KEY=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ
+REALITY_PUBLIC_KEY=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq
+REALITY_SHORT_ID=0123abcd
+state_save >/dev/null 2>&1
+state_defaults
+state_load
+check_eq yes "$REALITY_ENABLED" "状态回读 REALITY_ENABLED"
+check_eq 60003 "$REALITY_IN" "状态回读 REALITY_IN"
+check_eq 62003 "$REALITY_OUT" "状态回读 REALITY_OUT"
+check_eq www.npmjs.com "$REALITY_SNI" "状态回读 REALITY_SNI"
+check_eq 44444444-4444-4444-8444-444444444444 "$REALITY_UUID" "状态回读 REALITY_UUID"
+check_eq abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ "$REALITY_PRIVATE_KEY" "状态回读 REALITY_PRIVATE_KEY"
+check_eq ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq "$REALITY_PUBLIC_KEY" "状态回读 REALITY_PUBLIC_KEY"
+check_eq 0123abcd "$REALITY_SHORT_ID" "状态回读 REALITY_SHORT_ID"
+check_eq yes "$PREV_REALITY_ENABLED" "记录上一轮的 REALITY_ENABLED"
+check_eq 60003 "$PREV_REALITY_IN" "记录上一轮的 REALITY_IN"
+
+# 配置生成：开 / 关
+state_defaults
+TCP_IN=60004
+TCP_OUT=62004
+PUBLIC_ADDR=203.0.113.10
+NODE_PREFIX=demo
+CF_HOSTNAME=edge.example.com
+VLESS_UUID=00000000-0000-4000-8000-000000000000
+SNELL_PSK=FIXTURE_SNELL_PSK_DO_NOT_USE
+HY2_ENABLED=no
+CF_ENABLED=no
+REALITY_ENABLED=no
+render_config "$TMP/config-no-reality.json" >/dev/null 2>&1
+check_false "未启用时不生成 REALITY 入站" grep -q 'reality-in' "$TMP/config-no-reality.json"
+
+REALITY_ENABLED=yes
+REALITY_IN=60003
+REALITY_OUT=62003
+REALITY_SNI=www.npmjs.com
+REALITY_UUID=44444444-4444-4444-8444-444444444444
+REALITY_PRIVATE_KEY=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ
+REALITY_PUBLIC_KEY=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq
+REALITY_SHORT_ID=0123abcd
+render_config "$TMP/config-reality.json" >/dev/null 2>&1
+_rc=0
+json_valid "$TMP/config-reality.json" || _rc=$?
+if [ "$_rc" = 2 ]; then
+	skip "缺少 node 与 jq，跳过 JSON 结构校验"
+elif [ "$_rc" = 0 ]; then
+	pass "启用 REALITY 时生成的配置是合法 JSON"
+else
+	fail "启用 REALITY 时生成的配置不是合法 JSON"
+fi
+if command -v jq >/dev/null 2>&1; then
+	check_eq reality-in "$(jq -r 'first(.inbounds[] | select(.tls.reality.enabled == true) | .tag)' "$TMP/config-reality.json")" "REALITY 入站 tag 为 reality-in"
+	check_eq 60003 "$(jq -r 'first(.inbounds[] | select(.tag == "reality-in") | .listen_port)' "$TMP/config-reality.json")" "REALITY 入站监听内部端口"
+	check_eq xtls-rprx-vision "$(jq -r 'first(.inbounds[] | select(.tag == "reality-in") | .users[0].flow)' "$TMP/config-reality.json")" "REALITY 用户 flow 为 xtls-rprx-vision"
+	check_eq www.npmjs.com "$(jq -r 'first(.inbounds[] | select(.tag == "reality-in") | .tls.server_name)' "$TMP/config-reality.json")" "REALITY server_name 为 SNI"
+	check_eq www.npmjs.com "$(jq -r 'first(.inbounds[] | select(.tag == "reality-in") | .tls.reality.handshake.server)' "$TMP/config-reality.json")" "REALITY handshake server 为 SNI"
+	check_eq 443 "$(jq -r 'first(.inbounds[] | select(.tag == "reality-in") | .tls.reality.handshake.server_port)' "$TMP/config-reality.json")" "REALITY handshake 端口为 443"
+	check_eq 0123abcd "$(jq -r 'first(.inbounds[] | select(.tag == "reality-in") | .tls.reality.short_id[0])' "$TMP/config-reality.json")" "REALITY short_id 写入配置"
+	check_false "REALITY 公钥不写入服务端配置" grep -q 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq' "$TMP/config-reality.json"
+fi
+
+# 客户端导出：开 / 关
+cf_export_reset
+export_clients >/dev/null 2>&1
+check_eq 2 "$(export_node_count)" "仅 Snell + REALITY 时导出 2 个节点"
+check_true "clash 含 REALITY 节点" grep -q '^  - name: "demo-reality"$' "$EXPORT_DIR/clash.yaml"
+check_true "clash REALITY 使用外部端口" grep -q '^    port: 62003$' "$EXPORT_DIR/clash.yaml"
+check_true "clash REALITY flow" grep -q '^    flow: xtls-rprx-vision$' "$EXPORT_DIR/clash.yaml"
+check_true "clash REALITY servername" grep -q '^    servername: "www.npmjs.com"$' "$EXPORT_DIR/clash.yaml"
+check_true "clash REALITY 公钥" grep -q '^      public-key: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq"$' "$EXPORT_DIR/clash.yaml"
+check_true "clash REALITY short-id" grep -q '^      short-id: "0123abcd"$' "$EXPORT_DIR/clash.yaml"
+check_true "PROXY 组含 REALITY 节点" grep -q '^      - demo-reality$' "$EXPORT_DIR/clash.yaml"
+check_true "Shadowrocket REALITY 链接" grep -q '^vless://44444444-4444-4444-8444-444444444444@203.0.113.10:62003?encryption=none&security=reality&sni=www.npmjs.com&pbk=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq&sid=0123abcd&fp=chrome&flow=xtls-rprx-vision&type=tcp#demo-reality$' "$EXPORT_DIR/shadowrocket.txt"
+check_true "手填字段含 REALITY 段" grep -q '^\[VLESS REALITY\]$' "$EXPORT_DIR/manual-fields.txt"
+check_false "导出文件不含 REALITY 私钥" grep -rq 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ' "$EXPORT_DIR"
+
+REALITY_ENABLED=no
+export_clients >/dev/null 2>&1
+check_eq 1 "$(export_node_count)" "关闭 REALITY 后导出 1 个节点"
+check_false "关闭 REALITY 后不导出其节点" grep -q 'demo-reality' "$EXPORT_DIR/clash.yaml"
+check_false "关闭 REALITY 后不导出其链接" grep -q 'security=reality' "$EXPORT_DIR/shadowrocket.txt"
+
+# --export-only 路径：只靠 managed.env 重新生成 REALITY 节点
+REALITY_ENABLED=yes
+state_save >/dev/null 2>&1
+state_defaults
+state_load
+cf_export_reset
+export_clients >/dev/null 2>&1
+check_true "--export-only 状态可重新生成 REALITY 节点" grep -q '^  - name: "demo-reality"$' "$EXPORT_DIR/clash.yaml"
+if grep -q 'REALITY_SNI' "$REPO_DIR/deploy.sh"; then
+	pass "deploy.sh 的 --export-only 校验 REALITY 字段"
+else
+	fail "deploy.sh 未校验 REALITY 字段"
+fi
+
+# 凭据：沿用 / 接管 / 轮换
+if command -v openssl >/dev/null 2>&1; then
+	state_defaults
+	SNELL_PSK=KEEP_PSK
+	HY2_ENABLED=no
+	REALITY_ENABLED=yes
+	REALITY_UUID=44444444-4444-4444-8444-444444444444
+	gen_reality_keypair
+	_keep_priv=$REALITY_PRIVATE_KEY
+	_keep_pub=$REALITY_PUBLIC_KEY
+	REALITY_SHORT_ID=0123abcd
+	ROTATE=no
+	DISCOVERED_REALITY_UUID=''
+	DISCOVERED_REALITY_PRIVATE_KEY=''
+	DISCOVERED_REALITY_SHORT_ID=''
+	resolve_credentials >/dev/null 2>&1
+	check_eq "$_keep_priv" "$REALITY_PRIVATE_KEY" "默认沿用既有 REALITY 私钥"
+	check_eq "$_keep_pub" "$REALITY_PUBLIC_KEY" "默认沿用既有 REALITY 公钥"
+	check_eq "$_keep_pub" "$(reality_public_from_private "$_keep_priv")" "可由私钥推导公钥"
+
+	# 接管既有入站：只有私钥时推导公钥
+	REALITY_UUID=''
+	REALITY_PRIVATE_KEY=''
+	REALITY_PUBLIC_KEY=''
+	REALITY_SHORT_ID=''
+	DISCOVERED_REALITY_UUID=44444444-4444-4444-8444-444444444444
+	DISCOVERED_REALITY_PRIVATE_KEY=$_keep_priv
+	DISCOVERED_REALITY_SHORT_ID=89abcdef
+	resolve_credentials >/dev/null 2>&1
+	check_eq 44444444-4444-4444-8444-444444444444 "$REALITY_UUID" "接管既有 REALITY UUID"
+	check_eq "$_keep_priv" "$REALITY_PRIVATE_KEY" "接管既有 REALITY 私钥"
+	check_eq "$_keep_pub" "$REALITY_PUBLIC_KEY" "接管时由私钥推导公钥"
+	check_eq 89abcdef "$REALITY_SHORT_ID" "接管既有 REALITY short_id"
+
+	# 私钥格式无法识别时生成新密钥对，不中止
+	REALITY_PRIVATE_KEY=''
+	REALITY_PUBLIC_KEY=''
+	DISCOVERED_REALITY_PRIVATE_KEY=FIXTURE_REALITY_PRIVATE_KEY_DO_NOT_USE
+	resolve_credentials >/dev/null 2>&1
+	if valid_reality_key "$REALITY_PRIVATE_KEY" && valid_reality_key "$REALITY_PUBLIC_KEY"; then
+		pass "既有私钥不可识别时生成新密钥对"
+	else
+		fail "既有私钥不可识别时未生成新密钥对"
+	fi
+
+	_old_uuid=$REALITY_UUID
+	_old_priv=$REALITY_PRIVATE_KEY
+	_old_sid=$REALITY_SHORT_ID
+	ROTATE=yes
+	resolve_credentials >/dev/null 2>&1
+	if [ "$REALITY_UUID" != "$_old_uuid" ] && valid_uuid "$REALITY_UUID"; then
+		pass "--rotate 更换 REALITY UUID"
+	else
+		fail "--rotate 未正确更换 REALITY UUID"
+	fi
+	if [ "$REALITY_PRIVATE_KEY" != "$_old_priv" ] && valid_reality_key "$REALITY_PRIVATE_KEY" &&
+		[ "$REALITY_PUBLIC_KEY" = "$(reality_public_from_private "$REALITY_PRIVATE_KEY")" ]; then
+		pass "--rotate 更换 REALITY 密钥对且公私钥匹配"
+	else
+		fail "--rotate 未正确更换 REALITY 密钥对"
+	fi
+	if [ "$REALITY_SHORT_ID" != "$_old_sid" ] && valid_short_id "$REALITY_SHORT_ID"; then
+		pass "--rotate 更换 REALITY short_id"
+	else
+		fail "--rotate 未正确更换 REALITY short_id"
+	fi
+	ROTATE=no
+else
+	skip "缺少 openssl，跳过 REALITY 凭据测试"
+fi
+
+# 既有配置识别：受管 / 卖家 / 异常
+if command -v jq >/dev/null 2>&1; then
+	if classify_config "$TESTS_DIR/fixtures/managed-reality.json" >/dev/null 2>&1; then
+		pass "受管 REALITY 配置可被识别"
+	else
+		fail "受管 REALITY 配置未被识别：$MIGRATION_UNKNOWN"
+	fi
+	check_eq managed "$MIGRATION_KIND" "受管 REALITY 配置识别为 managed"
+	check_eq yes "$DISCOVERED_REALITY_MANAGED" "标记为受管 REALITY 入站"
+	if printf '%s' "$MIGRATION_MANAGED" | grep -q 'vless+reality reality-in 60003/tcp'; then
+		pass "受管 REALITY 入站列入保留清单"
+	else
+		fail "受管 REALITY 入站未列入保留清单：$MIGRATION_MANAGED"
+	fi
+	check_eq '' "$MIGRATION_DISABLED" "受管 REALITY 配置无停用入站"
+	check_eq 44444444-4444-4444-8444-444444444444 "$DISCOVERED_REALITY_UUID" "提取受管 REALITY UUID"
+	check_eq 0123abcd "$DISCOVERED_REALITY_SHORT_ID" "提取受管 REALITY short_id"
+	check_eq www.npmjs.com "$DISCOVERED_REALITY_SNI" "提取受管 REALITY SNI"
+	check_eq 60003 "$DISCOVERED_REALITY_PORT" "提取受管 REALITY 端口"
+
+	_cert=$CERT_FILE
+	_key=$KEY_FILE
+	CERT_FILE=/root/sing-box/conf/tls-cert.pem
+	KEY_FILE=/root/sing-box/conf/tls-key.pem
+	classify_config "$TESTS_DIR/fixtures/seller-sb6-config.json" >/dev/null 2>&1
+	CERT_FILE=$_cert
+	KEY_FILE=$_key
+	check_eq no "$DISCOVERED_REALITY_MANAGED" "卖家 REALITY 入站不是受管入站"
+	check_eq 11111111-1111-4111-8111-111111111111 "$DISCOVERED_REALITY_UUID" "提取卖家 REALITY UUID 供接管"
+	check_eq 60001 "$DISCOVERED_REALITY_PORT" "提取卖家 REALITY 端口供接管"
+	check_eq 0123abcd "$DISCOVERED_REALITY_SHORT_ID" "提取卖家 REALITY short_id 供接管"
+	if printf '%s' "$MIGRATION_DISABLED" | grep -q 'vless+reality'; then
+		pass "卖家 REALITY 入站仍列入停用清单"
+	else
+		fail "卖家 REALITY 入站未列入停用清单"
+	fi
+
+	jq '(.inbounds[] | select(.tag == "reality-in") | .network) = "tcp"' \
+		"$TESTS_DIR/fixtures/managed-reality.json" > "$TMP/reality-custom.json"
+	if classify_config "$TMP/reality-custom.json" >/dev/null 2>&1; then
+		fail "受管 REALITY 自定义字段应导致中止"
+	else
+		pass "受管 REALITY 自定义字段导致中止"
+	fi
+	if printf '%s' "$MIGRATION_UNKNOWN" | grep -q 'network'; then
+		pass "受管 REALITY 自定义字段名被列出"
+	else
+		fail "受管 REALITY 自定义字段名未被列出：$MIGRATION_UNKNOWN"
+	fi
+
+	jq '(.inbounds[] | select(.tag == "reality-in") | .users) += [{"name": "guest", "uuid": "55555555-5555-4555-8555-555555555555", "flow": "xtls-rprx-vision"}]' \
+		"$TESTS_DIR/fixtures/managed-reality.json" > "$TMP/reality-two-users.json"
+	if classify_config "$TMP/reality-two-users.json" >/dev/null 2>&1; then
+		fail "多用户受管 REALITY 应导致中止"
+	else
+		pass "多用户受管 REALITY 导致中止"
+	fi
+else
+	skip "缺少 jq，跳过 REALITY 配置识别测试"
+fi
+
+# 监听自检：启用时核对，关闭后核对旧端口停用
+SHLII_READY_RETRIES=1
+SHLII_READY_DELAY=0
+TCP_IN=60004
+HY2_ENABLED=no
+CF_ENABLED=no
+PREV_HY2_ENABLED=no
+PREV_CF_ENABLED=no
+DISABLED_PORTS=''
+REALITY_ENABLED=yes
+REALITY_IN=60003
+PREV_REALITY_ENABLED=yes
+PREV_REALITY_IN=60003
+_FAKE_PIDS=4242
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=4242,fd=6))
+tcp|0.0.0.0|60003|users:(("sing-box",pid=4242,fd=7))'
+check_true "REALITY 监听归属匹配时通过" run_listener_check
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=4242,fd=6))'
+check_false "缺少 REALITY 监听时不通过" run_listener_check
+REALITY_ENABLED=no
+check_true "关闭 REALITY 且旧端口未监听时通过" run_listener_check
+_FAKE_TABLE='tcp|0.0.0.0|60004|users:(("sing-box",pid=4242,fd=6))
+tcp|0.0.0.0|60003|users:(("other",pid=9999,fd=7))'
+check_false "关闭 REALITY 但旧端口仍监听时不通过" run_listener_check
+PREV_REALITY_ENABLED=no
+PREV_REALITY_IN=''
+
+if grep -q '是否启用 VLESS REALITY' "$REPO_DIR/deploy.sh"; then
+	pass "deploy.sh 提供 REALITY 启用选项"
+else
+	fail "deploy.sh 缺少 REALITY 启用选项"
+fi
+if grep -q 'www.npmjs.com' "$REPO_DIR/deploy.sh"; then
+	pass "REALITY SNI 默认 www.npmjs.com"
+else
+	fail "REALITY SNI 默认值缺失"
+fi
+
 printf '\n结果：通过 %s，失败 %s，跳过 %s\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1
 exit 0

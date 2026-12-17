@@ -3,6 +3,9 @@
 CERT_FINGERPRINT=''
 CERT_PIN_B64=''
 CERT_PIN_HEX=''
+: "${DISCOVERED_REALITY_UUID:=}"
+: "${DISCOVERED_REALITY_PRIVATE_KEY:=}"
+: "${DISCOVERED_REALITY_SHORT_ID:=}"
 CERT_CHOICE=''
 CERT_SRC_CERT=''
 CERT_SRC_KEY=''
@@ -28,6 +31,48 @@ gen_uuid() {
 	fi
 	die "无法生成 UUID：既没有可用的 sing-box，也没有 /proc/sys/kernel/random/uuid"
 }
+
+# REALITY 密钥用已是依赖的 openssl 生成 X25519 密钥对：
+# 私钥只在 shell 变量里流转，不落临时文件、不进 argv/环境变量/日志。
+# sing-box 的 private_key/public_key 是 32 字节原始密钥的 base64url（无填充）。
+_b64url_encode() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+_b64url_decode() {
+	_s=$(printf '%s' "$1" | tr -- '-_' '+/')
+	while [ $(( ${#_s} % 4 )) -ne 0 ]; do
+		_s="${_s}="
+	done
+	printf '%s' "$_s" | openssl base64 -d -A 2>/dev/null
+}
+
+# 生成新密钥对并写入 REALITY_PRIVATE_KEY / REALITY_PUBLIC_KEY
+gen_reality_keypair() {
+	_pem=$(openssl genpkey -algorithm X25519 2>/dev/null) || die "生成 REALITY X25519 密钥对失败"
+	_priv=$(printf '%s' "$_pem" | openssl pkey -outform DER 2>/dev/null | tail -c 32 | _b64url_encode)
+	_pub=$(printf '%s' "$_pem" | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | _b64url_encode)
+	_pem=''
+	if ! valid_reality_key "$_priv" || ! valid_reality_key "$_pub"; then
+		die "生成的 REALITY 密钥格式异常，已中止"
+	fi
+	REALITY_PRIVATE_KEY=$_priv
+	REALITY_PUBLIC_KEY=$_pub
+}
+
+# 由既有私钥推导公钥（接管卖家/既有 REALITY 入站时，配置里只有私钥）：
+# 把 32 字节原始私钥拼回 PKCS#8 DER 前缀，交给 openssl 导出公钥。
+reality_public_from_private() {
+	valid_reality_key "$1" || return 1
+	_pub=$(
+		{
+			printf '\060\056\002\001\000\060\005\006\003\053\145\156\004\042\004\040'
+			_b64url_decode "$1"
+		} | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | _b64url_encode
+	)
+	valid_reality_key "$_pub" || return 1
+	printf '%s' "$_pub"
+}
+
+gen_reality_short_id() { openssl rand -hex 8; }
 
 # 仅在显式 --rotate 或缺少凭据时生成；沿用受管状态或既有配置中的值
 resolve_credentials() {
@@ -56,6 +101,51 @@ resolve_credentials() {
 		else
 			HY2_PASSWORD=$(gen_hy2_password)
 			ok "已生成新的 Hysteria2 密码"
+		fi
+	fi
+
+	if [ "$REALITY_ENABLED" = yes ]; then
+		if [ "$ROTATE" = yes ]; then
+			REALITY_UUID=$(gen_uuid)
+			gen_reality_keypair
+			REALITY_SHORT_ID=$(gen_reality_short_id)
+			ok "已按 --rotate 更换 REALITY UUID、密钥对与 short_id"
+		else
+			if valid_uuid "$REALITY_UUID"; then
+				ok "沿用受管状态中的 REALITY UUID"
+			elif valid_uuid "$DISCOVERED_REALITY_UUID"; then
+				REALITY_UUID=$DISCOVERED_REALITY_UUID
+				ok "沿用既有 REALITY 入站的 UUID"
+			else
+				REALITY_UUID=$(gen_uuid)
+				ok "已生成新的 REALITY UUID"
+			fi
+			if valid_reality_key "$REALITY_PRIVATE_KEY"; then
+				# 公钥始终由私钥推导，避免受管状态里公私钥不一致时导出错误公钥
+				REALITY_PUBLIC_KEY=$(reality_public_from_private "$REALITY_PRIVATE_KEY") ||
+					die "无法由受管状态中的 REALITY 私钥推导公钥，已中止"
+				ok "沿用受管状态中的 REALITY 密钥对"
+			elif valid_reality_key "$DISCOVERED_REALITY_PRIVATE_KEY"; then
+				REALITY_PRIVATE_KEY=$DISCOVERED_REALITY_PRIVATE_KEY
+				REALITY_PUBLIC_KEY=$(reality_public_from_private "$REALITY_PRIVATE_KEY") ||
+					die "无法由既有 REALITY 入站的私钥推导公钥，已中止"
+				ok "沿用既有 REALITY 入站的密钥对"
+			else
+				if [ -n "$DISCOVERED_REALITY_PRIVATE_KEY" ]; then
+					warn "既有 REALITY 私钥格式无法识别，将生成新的密钥对（旧客户端需更新公钥）"
+				fi
+				gen_reality_keypair
+				ok "已生成新的 REALITY 密钥对"
+			fi
+			if valid_short_id "$REALITY_SHORT_ID"; then
+				ok "沿用受管状态中的 REALITY short_id"
+			elif valid_short_id "$DISCOVERED_REALITY_SHORT_ID"; then
+				REALITY_SHORT_ID=$DISCOVERED_REALITY_SHORT_ID
+				ok "沿用既有 REALITY 入站的 short_id"
+			else
+				REALITY_SHORT_ID=$(gen_reality_short_id)
+				ok "已生成新的 REALITY short_id"
+			fi
 		fi
 	fi
 }
@@ -185,6 +275,26 @@ render_config() {
 			printf '        "alpn": [ "h3" ],\n'
 			printf '        "certificate_path": "%s",\n' "$CERT_FILE"
 			printf '        "key_path": "%s"\n' "$KEY_FILE"
+			printf '      }\n'
+			printf '    }'
+		fi
+		if [ "$REALITY_ENABLED" = yes ]; then
+			printf ',\n'
+			printf '    {\n'
+			printf '      "type": "vless",\n'
+			printf '      "tag": "reality-in",\n'
+			printf '      "listen": "0.0.0.0",\n'
+			printf '      "listen_port": %s,\n' "$REALITY_IN"
+			printf '      "users": [ { "name": "default", "uuid": "%s", "flow": "xtls-rprx-vision" } ],\n' "$REALITY_UUID"
+			printf '      "tls": {\n'
+			printf '        "enabled": true,\n'
+			printf '        "server_name": "%s",\n' "$REALITY_SNI"
+			printf '        "reality": {\n'
+			printf '          "enabled": true,\n'
+			printf '          "handshake": { "server": "%s", "server_port": 443 },\n' "$REALITY_SNI"
+			printf '          "private_key": "%s",\n' "$REALITY_PRIVATE_KEY"
+			printf '          "short_id": [ "%s" ]\n' "$REALITY_SHORT_ID"
+			printf '        }\n'
 			printf '      }\n'
 			printf '    }'
 		fi

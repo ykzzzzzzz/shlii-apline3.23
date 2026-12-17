@@ -3,6 +3,7 @@
 # Cloudflare 节点可按「默认优选 IP / 手动输入 IP / 仅原始域名」三种模式导出。
 
 : "${SHLII_CF_IPS_FILE:=$REPO_DIR/cf-ips.txt}"
+: "${REALITY_ENABLED:=no}"
 
 CF_IPS_FILE=$SHLII_CF_IPS_FILE
 CF_EXPORT_MODE=''
@@ -31,6 +32,9 @@ EOF
 export_node_count() {
 	_n=1
 	if [ "$HY2_ENABLED" = yes ]; then
+		_n=$((_n + 1))
+	fi
+	if [ "$REALITY_ENABLED" = yes ]; then
 		_n=$((_n + 1))
 	fi
 	if [ "$CF_ENABLED" = yes ]; then
@@ -209,6 +213,7 @@ export_clients() {
 
 	N_SNELL=$(url_encode "${NODE_PREFIX}-snell")
 	N_HY2=$(url_encode "${NODE_PREFIX}-hy2")
+	N_REALITY=$(url_encode "${NODE_PREFIX}-reality")
 	_addr_uri=$(addr_for_uri "$PUBLIC_ADDR")
 
 	{
@@ -238,6 +243,22 @@ export_clients() {
 			printf '    alpn:\n'
 			printf '      - h3\n'
 		fi
+		if [ "$REALITY_ENABLED" = yes ]; then
+			printf '  - name: "%s"\n' "$N_REALITY"
+			printf '    type: vless\n'
+			printf '    server: "%s"\n' "$PUBLIC_ADDR"
+			printf '    port: %s\n' "$REALITY_OUT"
+			printf '    uuid: "%s"\n' "$REALITY_UUID"
+			printf '    network: tcp\n'
+			printf '    tls: true\n'
+			printf '    udp: false\n'
+			printf '    flow: xtls-rprx-vision\n'
+			printf '    servername: "%s"\n' "$REALITY_SNI"
+			printf '    client-fingerprint: chrome\n'
+			printf '    reality-opts:\n'
+			printf '      public-key: "%s"\n' "$REALITY_PUBLIC_KEY"
+			printf '      short-id: "%s"\n' "$REALITY_SHORT_ID"
+		fi
 		cf_node_records | while IFS=' ' read -r _nm _srv; do
 			[ -n "$_nm" ] || continue
 			printf '  - name: "%s"\n' "$_nm"
@@ -262,6 +283,9 @@ export_clients() {
 		if [ "$HY2_ENABLED" = yes ]; then
 			printf '      - %s\n' "$N_HY2"
 		fi
+		if [ "$REALITY_ENABLED" = yes ]; then
+			printf '      - %s\n' "$N_REALITY"
+		fi
 		cf_node_records | while IFS=' ' read -r _nm _srv; do
 			[ -n "$_nm" ] || continue
 			printf '      - %s\n' "$_nm"
@@ -279,6 +303,12 @@ export_clients() {
 			printf '# Hysteria2：pinSHA256 为证书 SHA256 指纹（base64 形式，待实测）\n'
 			printf 'hysteria2://%s@%s:%s?sni=%s&alpn=h3&pinSHA256=%s#%s\n' \
 				"$HY2_PASSWORD" "$_addr_uri" "$UDP_OUT" "$HY2_SNI" "$(uri_escape "$CERT_PIN_B64")" "$N_HY2"
+		fi
+		if [ "$REALITY_ENABLED" = yes ]; then
+			printf '# VLESS REALITY：直连外部 TCP 端口，SNI %s\n' "$REALITY_SNI"
+			printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&pbk=%s&sid=%s&fp=chrome&flow=xtls-rprx-vision&type=tcp#%s\n' \
+				"$REALITY_UUID" "$_addr_uri" "$REALITY_OUT" "$REALITY_SNI" \
+				"$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "$N_REALITY"
 		fi
 		if [ "$CF_ENABLED" = yes ]; then
 			printf '# VLESS WS：经 Cloudflare，端口 443，SNI 与 Host 均为 %s，路径 %s\n' \
@@ -313,6 +343,17 @@ export_clients() {
 			printf '  pinSHA256（base64 形式，待实测）：%s\n' "$CERT_PIN_B64"
 			printf '  pinSHA256（十六进制形式，待实测）：%s\n' "$CERT_PIN_HEX"
 		fi
+		if [ "$REALITY_ENABLED" = yes ]; then
+			printf '\n[VLESS REALITY]\n'
+			printf '  服务器地址：%s\n' "$PUBLIC_ADDR"
+			printf '  端口（厂商映射的外部 TCP 端口）：%s\n' "$REALITY_OUT"
+			printf '  UUID：%s\n' "$REALITY_UUID"
+			printf '  传输：TCP；TLS：REALITY；flow：xtls-rprx-vision\n'
+			printf '  SNI / servername：%s\n' "$REALITY_SNI"
+			printf '  公钥（public-key / pbk）：%s\n' "$REALITY_PUBLIC_KEY"
+			printf '  short-id：%s\n' "$REALITY_SHORT_ID"
+			printf '  客户端指纹：chrome\n'
+		fi
 		if [ "$CF_ENABLED" = yes ]; then
 			printf '\n[VLESS WS，经 Cloudflare]\n'
 			printf '  导出模式：%s\n' "$(cf_export_mode_label)"
@@ -345,9 +386,14 @@ print_export_summary() {
 	printf '    manual-fields.txt\n'
 	printf '  外部端口：TCP %s' "$TCP_OUT"
 	if [ "$HY2_ENABLED" = yes ]; then
-		printf '，UDP %s\n' "$UDP_OUT"
-	else
-		printf '（未启用 UDP Hysteria2）\n'
+		printf '，UDP %s' "$UDP_OUT"
+	fi
+	if [ "$REALITY_ENABLED" = yes ]; then
+		printf '，REALITY TCP %s' "$REALITY_OUT"
+	fi
+	printf '\n'
+	if [ "$REALITY_ENABLED" = yes ]; then
+		printf '  VLESS REALITY：%s:%s，SNI %s\n' "$PUBLIC_ADDR" "$REALITY_OUT" "$REALITY_SNI"
 	fi
 	if [ "$CF_ENABLED" = yes ]; then
 		printf '  Cloudflare：%s → http://127.0.0.1:%s%s（%s，%s 个节点）\n' \

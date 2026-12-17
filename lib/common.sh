@@ -81,6 +81,9 @@ redact() {
 	sed -e "s|${SNELL_PSK:-__none__}|[REDACTED]|g" \
 		-e "s|${HY2_PASSWORD:-__none__}|[REDACTED]|g" \
 		-e "s|${VLESS_UUID:-__none__}|[REDACTED]|g" \
+		-e "s|${REALITY_UUID:-__none__}|[REDACTED]|g" \
+		-e "s|${REALITY_PRIVATE_KEY:-__none__}|[REDACTED]|g" \
+		-e "s|${DISCOVERED_REALITY_PRIVATE_KEY:-__none__}|[REDACTED]|g" \
 		-e "s|${TOKEN_NEW:-__none__}|[REDACTED]|g"
 }
 
@@ -256,6 +259,24 @@ valid_uuid() {
 	return 0
 }
 
+# REALITY 的 X25519 密钥是 32 字节的 base64url（无填充），固定 43 字符
+valid_reality_key() {
+	[ "${#1}" -eq 43 ] || return 1
+	case "$1" in
+	*[!A-Za-z0-9_-]*) return 1 ;;
+	esac
+	return 0
+}
+
+# REALITY short_id 是不超过 8 字节的十六进制串（偶数位，最长 16 字符）
+valid_short_id() {
+	case "$1" in
+	'' | *[!0-9a-fA-F]*) return 1 ;;
+	esac
+	[ "${#1}" -le 16 ] || return 1
+	[ $(( ${#1} % 2 )) -eq 0 ]
+}
+
 valid_name() {
 	case "$1" in
 	'' | *[!A-Za-z0-9._-]*) return 1 ;;
@@ -309,7 +330,7 @@ ask_yesno() {
 	done
 }
 
-# ask_port <标签> <默认值> <是否必填 0|1> <协议 tcp|udp> <禁止端口> <是否检查本机占用 0|1>
+# ask_port <标签> <默认值> <是否必填 0|1> <协议 tcp|udp> <禁止端口（空格分隔，可多个）> <是否检查本机占用 0|1>
 ask_port() {
 	_label=$1
 	_def=${2:-}
@@ -332,8 +353,21 @@ ask_port() {
 		fi
 		normalize_port "$REPLY_VALUE"
 		_v=$NORM_PORT
-		if [ "$_proto" = tcp ] && [ -n "$_forbid" ] && [ "$_v" = "$_forbid" ]; then
-			warn "不能与本机 VLESS WS 回环端口 $_forbid/tcp 冲突"
+		_conflict=''
+		if [ "$_proto" = tcp ]; then
+			for _fp in $_forbid; do
+				if [ "$_v" = "$_fp" ]; then
+					_conflict=$_fp
+					break
+				fi
+			done
+		fi
+		if [ -n "$_conflict" ]; then
+			if [ "$_conflict" = "$VLESS_WS_PORT" ]; then
+				warn "不能与本机 VLESS WS 回环端口 $_conflict/tcp 冲突"
+			else
+				warn "不能与已选择的 TCP 端口 $_conflict 冲突"
+			fi
 			continue
 		fi
 		if [ "$_local" = 1 ]; then

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 一键部署：Alpine 3.21 / 3.23 x86_64 NAT VPS 上的 sing-box（Snell / 可选 Hysteria2 / VLESS-WS）与 cloudflared。
+# 一键部署：Alpine 3.21 / 3.23 x86_64 NAT VPS 上的 sing-box（Snell / 可选 Hysteria2 / 可选 VLESS REALITY / VLESS-WS）与 cloudflared。
 # 用法：sh ./deploy.sh [--rotate] [--version] [--help]
 set -eu
 
@@ -25,7 +25,7 @@ usage() {
 用法：sh ./deploy.sh [选项]
 
 选项：
-  --rotate       显式更换 Snell PSK、Hysteria2 密码与自签证书（默认沿用既有凭据）
+  --rotate       显式更换 Snell PSK、Hysteria2 密码、REALITY UUID/密钥对/short_id 与自签证书（默认沿用既有凭据）
   --export-only  只重新生成客户端导出：不重装、不重启服务、不更换凭据
   --version      显示脚本版本
   -h, --help     显示本帮助
@@ -34,8 +34,9 @@ usage() {
       → 应用 → 服务器自检 → 登记开机自启 → 生成本机客户端导出
 
 交互提问会依次确认：是否启用 UDP Hysteria2、是否启用 Cloudflare Tunnel（不启用则跳过
-cloudflared、hostname、UUID、VLESS WS 入站与对应导出节点）、端口、公网入口地址、节点名前缀，
-以及 Cloudflare 节点导出模式（默认优选 IP / 手动输入 IP / 仅原始域名）。
+cloudflared、hostname、UUID、VLESS WS 入站与对应导出节点）、是否启用 VLESS REALITY
+（默认否；启用时确认内部/外部 TCP 端口与 SNI，SNI 默认 www.npmjs.com）、端口、公网入口地址、
+节点名前缀，以及 Cloudflare 节点导出模式（默认优选 IP / 手动输入 IP / 仅原始域名）。
 
 --export-only 只读取 $MANAGED_ENV 里的既有参数与凭据并重写 $EXPORT_DIR，不会触碰
 sing-box 配置、二进制、服务、Cloudflare Tunnel 与厂商映射；不能与 --rotate 同用。
@@ -86,6 +87,11 @@ collect_answers() {
 		ok "未启用 Cloudflare：不安装 cloudflared、不询问 hostname 与 UUID、不创建 VLESS WS 入站与导出节点"
 	fi
 
+	_def=no
+	if [ "$REALITY_ENABLED" = yes ]; then _def=yes; fi
+	ask_yesno "是否启用 VLESS REALITY？" "$_def"
+	REALITY_ENABLED=$REPLY_VALUE
+
 	ask_port "Snell TCP 内部监听端口" "$TCP_IN" 0 tcp "$VLESS_WS_PORT" 1
 	TCP_IN=$REPLY_VALUE
 	ask_port "Snell TCP 外部端口（厂商面板映射，必填）" "$TCP_OUT" 1 tcp '' 0
@@ -98,6 +104,43 @@ collect_answers() {
 		UDP_OUT=$REPLY_VALUE
 	else
 		ok "未启用 Hysteria2：不再询问 UDP 端口，不创建 UDP 监听与导出节点"
+	fi
+
+	if [ "$REALITY_ENABLED" = yes ]; then
+		_def=${REALITY_IN:-60003}
+		# 接管卖家旧 REALITY 时，内部端口默认沿用其监听端口
+		if [ "$PREV_REALITY_ENABLED" != yes ] && [ "$DISCOVERED_REALITY_MANAGED" != yes ] &&
+			valid_port "$DISCOVERED_REALITY_PORT"; then
+			normalize_port "$DISCOVERED_REALITY_PORT"
+			_def=$NORM_PORT
+		fi
+		ask_port "VLESS REALITY TCP 内部监听端口" "$_def" 0 tcp "$VLESS_WS_PORT $TCP_IN" 1
+		REALITY_IN=$REPLY_VALUE
+		ask_port "VLESS REALITY TCP 外部端口（厂商面板映射，必填）" "$REALITY_OUT" 1 tcp "$TCP_OUT" 0
+		REALITY_OUT=$REPLY_VALUE
+		_def=$REALITY_SNI
+		if [ -z "$_def" ] && [ "$DISCOVERED_REALITY_MANAGED" = yes ]; then
+			_def=$DISCOVERED_REALITY_SNI
+		fi
+		if [ -z "$_def" ]; then _def=www.npmjs.com; fi
+		while :; do
+			ask "VLESS REALITY SNI（伪装目标域名）" "$_def"
+			if valid_fqdn "$REPLY_VALUE"; then
+				REALITY_SNI=$REPLY_VALUE
+				break
+			fi
+			warn "SNI 需要是有效域名，例如 www.npmjs.com"
+		done
+		# 接管的旧入站端口若与本次 REALITY 内部端口相同，不再视为已停用端口
+		_kept=''
+		for _dp in $DISABLED_PORTS; do
+			if [ "$_dp" != "$REALITY_IN/tcp" ]; then
+				_kept="$_kept $_dp"
+			fi
+		done
+		DISABLED_PORTS=$_kept
+	else
+		ok "未启用 VLESS REALITY：不创建 REALITY 监听与导出节点"
 	fi
 
 	_detected=$(detect_egress_ip 2>/dev/null || printf '')
@@ -227,6 +270,12 @@ show_summary() {
 	else
 		printf '  Hysteria2：未启用（不创建监听与导出节点）\n'
 	fi
+	if [ "$REALITY_ENABLED" = yes ]; then
+		printf '  VLESS REALITY：外部 TCP %s → 内部 %s/tcp，SNI %s，flow xtls-rprx-vision\n' \
+			"$REALITY_OUT" "$REALITY_IN" "$REALITY_SNI"
+	else
+		printf '  VLESS REALITY：未启用（不创建监听与导出节点）\n'
+	fi
 	printf '  VLESS WS：'
 	if [ "$CF_ENABLED" = yes ]; then
 		printf '127.0.0.1:%s%s，经 Cloudflare hostname %s\n' \
@@ -237,11 +286,15 @@ show_summary() {
 		printf '未启用（未选择 Cloudflare）\n'
 	fi
 	printf '  公网入口地址：%s；节点名前缀：%s\n' "$PUBLIC_ADDR" "$NODE_PREFIX"
-	printf '  凭据：Snell PSK %s；Hysteria2 密码 %s；VLESS UUID %s\n' \
-		"$(mask "$SNELL_PSK")" "$(mask "$HY2_PASSWORD")" "$(mask "$VLESS_UUID")"
+	printf '  凭据：Snell PSK %s；Hysteria2 密码 %s；VLESS UUID %s；REALITY UUID %s\n' \
+		"$(mask "$SNELL_PSK")" "$(mask "$HY2_PASSWORD")" "$(mask "$VLESS_UUID")" \
+		"$(mask "$REALITY_UUID")"
 	printf '\n  需要你在厂商面板完成：TCP %s → %s/tcp' "$TCP_OUT" "$TCP_IN"
 	if [ "$HY2_ENABLED" = yes ]; then
 		printf '，UDP %s → %s/udp' "$UDP_OUT" "$UDP_IN"
+	fi
+	if [ "$REALITY_ENABLED" = yes ]; then
+		printf '，REALITY TCP %s → %s/tcp' "$REALITY_OUT" "$REALITY_IN"
 	fi
 	if [ "$CF_ENABLED" = yes ]; then
 		printf '\n  需要你在 Cloudflare Zero Trust 完成：%s 的 Service 设为 http://127.0.0.1:%s\n' \
@@ -354,6 +407,9 @@ finish() {
 	if [ "$HY2_ENABLED" = yes ]; then
 		printf '，UDP %s → %s/udp' "$UDP_OUT" "$UDP_IN"
 	fi
+	if [ "$REALITY_ENABLED" = yes ]; then
+		printf '，REALITY TCP %s → %s/tcp' "$REALITY_OUT" "$REALITY_IN"
+	fi
 	if [ "$CF_ENABLED" = yes ]; then
 		printf '\n    2) Cloudflare Zero Trust：%s 的 Service 设为 http://127.0.0.1:%s\n' \
 			"$CF_HOSTNAME" "$VLESS_WS_PORT"
@@ -387,6 +443,15 @@ export_only_main() {
 		[ -n "$HY2_SNI" ] || die "$MANAGED_ENV 缺少 Hysteria2 SNI，请完整重跑一次部署"
 		[ -f "$CERT_FILE" ] || die "缺少证书 $CERT_FILE，无法导出 Hysteria2 指纹"
 		cert_pins
+	fi
+	if [ "$REALITY_ENABLED" = yes ]; then
+		[ -n "$REALITY_OUT" ] || die "$MANAGED_ENV 缺少 REALITY 外部端口，请完整重跑一次部署"
+		valid_fqdn "$REALITY_SNI" || die "$MANAGED_ENV 缺少可用的 REALITY SNI，请完整重跑一次部署"
+		valid_uuid "$REALITY_UUID" || die "$MANAGED_ENV 缺少可用的 REALITY UUID，请完整重跑一次部署"
+		valid_reality_key "$REALITY_PRIVATE_KEY" || die "$MANAGED_ENV 缺少可用的 REALITY 私钥，请完整重跑一次部署"
+		REALITY_PUBLIC_KEY=$(reality_public_from_private "$REALITY_PRIVATE_KEY") ||
+			die "无法由 $MANAGED_ENV 中的 REALITY 私钥推导公钥，请完整重跑一次部署"
+		valid_short_id "$REALITY_SHORT_ID" || die "$MANAGED_ENV 缺少可用的 REALITY short_id，请完整重跑一次部署"
 	fi
 	ok "沿用 $MANAGED_ENV 中的端口、地址与凭据；不重装、不重启服务、不更换凭据"
 

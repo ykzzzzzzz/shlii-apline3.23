@@ -1,0 +1,83 @@
+{
+  "dns": {
+    "final": "dns-local",
+    "servers": [
+      {
+        "tag": "dns-local",
+        "type": "local"
+      }
+    ],
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "listen_port": 60004,
+      "psk": "FIXTURE_SNELL_V5_PSK_DO_NOT_USE",
+      "tag": "snell-in",
+      "type": "snell",
+      "version": 5
+    },
+    {
+      "listen": "0.0.0.0",
+      "listen_port": 60003,
+      "tag": "reality-in",
+      "tls": {
+        "enabled": true,
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "www.npmjs.com",
+            "server_port": 443
+          },
+          "private_key": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+          "short_id": [
+            "0123abcd"
+          ]
+        },
+        "server_name": "www.npmjs.com"
+      },
+      "type": "vless",
+      "users": [
+        {
+          "flow": "xtls-rprx-vision",
+          "name": "default",
+          "uuid": "44444444-4444-4444-8444-444444444444"
+        }
+      ]
+    },
+    {
+      "listen": "127.0.0.1",
+      "listen_port": 10001,
+      "tag": "vless-ws-in",
+      "transport": {
+        "path": "/cf",
+        "type": "ws"
+      },
+      "type": "vless",
+      "users": [
+        {
+          "name": "default",
+          "uuid": "33333333-3333-4333-8333-333333333333"
+        }
+      ]
+    }
+  ],
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": {
+      "server": "dns-local",
+      "strategy": "prefer_ipv4"
+    },
+    "final": "direct"
+  }
+}
